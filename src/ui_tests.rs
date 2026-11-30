@@ -1278,6 +1278,37 @@ fn production_folder_import_failure_feedback_and_delete_open_book() {
 }
 
 #[test]
+fn production_reimport_recovers_the_open_reading_tab() {
+    for filename in ["sample.epub", "sample.pdf"] {
+        let mut h = Harness::new(&format!("restore-{filename}"));
+        let id = h.import(filename);
+        let managed = h.cx.read(|cx| {
+            let app = h.app.read(cx);
+            app.paths.books().join(&app.books[0].filename)
+        });
+        std::fs::remove_file(managed).unwrap();
+        h.click(&format!("open-{}", id.0));
+        h.wait(|app, cx| match &app.sessions[&id].read(cx).state {
+            ReaderState::Failed(_) => true,
+            ReaderState::Pdf(pdf) => pdf.read(cx).load_error().is_some(),
+            _ => false,
+        });
+        assert_eq!(h.import(filename), id);
+        h.wait(|app, cx| match &app.sessions[&id].read(cx).state {
+            ReaderState::Epub(_) => true,
+            ReaderState::Pdf(pdf) => pdf.read(cx).page_count() > 0,
+            _ => false,
+        });
+        h.cx.read(|cx| {
+            let app = h.app.read(cx);
+            assert_eq!(app.workspace.active, Some(id));
+            assert_eq!(app.workspace.tabs, [id]);
+            assert!(app.status_text().contains("已恢复 1 本"));
+        });
+    }
+}
+
+#[test]
 fn production_failed_rename_keeps_latest_position_and_original() {
     let mut h = Harness::new("rename-failure");
     let id = h.import("sample.epub");

@@ -1,8 +1,6 @@
-#[cfg(feature = "test-support")]
-use crate::reading::ReaderState;
 use crate::{
     controls::icon,
-    reading::{CoverImages, ReadingSession},
+    reading::{CoverImages, ReaderState, ReadingSession},
     shelf::ShelfTable,
 };
 use anyhow::Result;
@@ -307,6 +305,26 @@ impl ReaderApp {
         .detach();
         cx.notify();
     }
+    fn retry_restored_session(&mut self, id: BookId, cx: &mut Context<Self>) {
+        let Some(session) = self.sessions.get(&id) else {
+            return;
+        };
+        let retry = match &session.read(cx).state {
+            ReaderState::Failed(_) | ReaderState::Loading => true,
+            ReaderState::Pdf(pdf) => {
+                let pdf = pdf.read(cx);
+                pdf.load_error().is_some() || (pdf.page_count() == 0 && !pdf.is_locked())
+            }
+            ReaderState::Epub(_) => false,
+        };
+        if retry {
+            self.sessions.remove(&id);
+            self.create_session(id, cx);
+            if self.workspace.active == Some(id) {
+                self.activate_reading(cx);
+            }
+        }
+    }
     pub(crate) fn request_books(&mut self) -> u64 {
         self.books_requested += 1;
         self.books_requested
@@ -508,6 +526,16 @@ impl ReaderApp {
                     Ok((results, books)) => {
                         this.apply_books(revision, books, cx);
                         let imported = results.iter().filter(|r| r.status == "imported").count();
+                        let mut restored = 0;
+                        for id in results.iter().filter(|r| r.status == "restored").filter_map(|r| r.id) {
+                            restored += 1;
+                            this.retry_restored_session(id, cx);
+                        }
+                        let recovery = if restored > 0 {
+                            format!("，已恢复 {restored} 本")
+                        } else {
+                            String::new()
+                        };
                         let duplicates = results.iter().filter(|r| r.status == "duplicate").count();
                         let skipped = results.iter().filter(|r| r.status == "skipped").count();
                         let failures = results
@@ -520,7 +548,7 @@ impl ReaderApp {
                             })
                             .collect::<Vec<_>>();
                         this.show_status(format!(
-                            "已导入 {imported} 本，跳过 {duplicates} 本重复书籍及 {skipped} 项非书籍或嵌套链接，失败 {} 项。{}",
+                            "已导入 {imported} 本{recovery}，跳过 {duplicates} 本重复书籍及 {skipped} 项非书籍或嵌套链接，失败 {} 项。{}",
                             failures.len(),
                             failures.join("；")
                         ), cx);

@@ -104,6 +104,26 @@ class LibraryTests(RuntimeCase):
         self.assertEqual(list((self.library / "data/books").iterdir()), [])
         self.assertFalse(self.commands({"op": "position", "id": book_id, "location": location})[0]["ok"])
 
+    def test_reimport_restores_missing_managed_copy_and_preserves_book(self):
+        source, book_id = self.import_epub()
+        location = {"format": "epub", "href": "/OPS/one.xhtml", "anchor": "p30"}
+        self.command(op="position", id=book_id, location=location)
+        book = self.command(op="rename", id=book_id, title="保留我的书名")
+        other_source = self.sources / "other.pdf"
+        pdf(other_source)
+        self.command(op="import", paths=[str(other_source)])
+        original_shelf = self.command(op="books")
+        managed = self.library / "data/books" / book["filename"]
+        managed.unlink()
+
+        result = self.command(op="import", paths=[str(source)])[0]
+        self.assertEqual(result["status"], "restored")
+        self.assertEqual(result["id"], book_id)
+        self.assertEqual(managed.read_bytes(), source.read_bytes())
+        self.assertEqual(self.command(op="books"), original_shelf)
+        self.assertTrue(self.command(op="epub", id=book_id)["chapters"])
+        self.assertEqual(self.command(op="import", paths=[str(source)])[0]["status"], "duplicate")
+
     def test_settings_format_validation_and_restart(self):
         _, book_id = self.import_epub()
         settings = self.command(op="settings")

@@ -112,10 +112,10 @@ impl Library {
         files.dedup();
         for path in files {
             let outcome = match self.import_file(&path) {
-                Ok((id, duplicate)) => ImportOutcome {
+                Ok((id, status)) => ImportOutcome {
                     path,
                     id: Some(id),
-                    status: if duplicate { "duplicate" } else { "imported" }.into(),
+                    status: status.into(),
                     error: None,
                 },
                 Err(e) => ImportOutcome {
@@ -129,7 +129,7 @@ impl Library {
         }
         results
     }
-    fn import_file(&mut self, source: &Path) -> Result<(BookId, bool)> {
+    fn import_file(&mut self, source: &Path) -> Result<(BookId, &'static str)> {
         let format = source
             .extension()
             .and_then(|s| s.to_str())
@@ -155,15 +155,33 @@ impl Library {
         output.sync_all()?;
         drop(output);
         let digest = format!("{:x}", hash.finalize());
-        if let Some(id) = self
+        if let Some((id, filename)) = self
             .db
-            .query_row("SELECT id FROM books WHERE digest=?1", [&digest], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT id,filename FROM books WHERE digest=?1",
+                [&digest],
+                |row| Ok((BookId(row.get(0)?), row.get::<_, String>(1)?)),
+            )
             .optional()?
         {
-            fs::remove_file(&staging)?;
-            return Ok((BookId(id), true));
+            let target = self.paths.books().join(filename);
+            match fs::symlink_metadata(&target) {
+                Ok(metadata) => {
+                    ensure!(
+                        metadata.is_file(),
+                        "托管路径不是普通文件：{}",
+                        target.display()
+                    );
+                    fs::remove_file(&staging)?;
+                    return Ok((id, "duplicate"));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::rename(&staging, &target)?;
+                    sync_directory(&self.paths.books())?;
+                    return Ok((id, "restored"));
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         let fallback = source.file_stem().unwrap_or_default().to_string_lossy();
         let (metadata, cover) = formats::inspect(&staging, format, &fallback)?;
@@ -186,7 +204,7 @@ impl Library {
             let _ = fs::remove_file(target);
             return Err(e.into());
         }
-        Ok((BookId(self.db.last_insert_rowid()), false))
+        Ok((BookId(self.db.last_insert_rowid()), "imported"))
     }
     pub fn record_open(&mut self, id: BookId) -> Result<()> {
         let updated = self.db.execute(
@@ -278,7 +296,7 @@ impl Library {
         for book in books {
             if !self.path(&book).is_file() {
                 self.diagnostics.borrow_mut().push(format!(
-                    "《{}》的托管文件缺失，请恢复 {}",
+                    "《{}》的托管文件缺失，请重新导入原书或恢复 {}",
                     book.display_title,
                     self.path(&book).display()
                 ));
