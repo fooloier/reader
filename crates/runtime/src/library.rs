@@ -2,7 +2,7 @@ use crate::{AppPaths, formats};
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use reader_core::{Book, BookId, Format, Location, Settings, Workspace};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -66,38 +66,14 @@ impl Library {
     }
     pub fn books(&self) -> Result<Vec<Book>> {
         let mut query = self.db.prepare("SELECT id,digest,format,metadata,title,filename,cover,location FROM books ORDER BY recency DESC, id DESC")?;
-        let rows = query.query_map([], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-            ))
-        })?;
-        rows.map(|row| {
-            let (id, digest, format, metadata, display_title, filename, cover, location) = row?;
-            Ok(Book {
-                id: BookId(id),
-                digest,
-                format: Format::from_extension(&format).context("书库格式无效")?,
-                metadata: serde_json::from_str(&metadata)?,
-                display_title,
-                filename,
-                cover,
-                location: location.map(|v| serde_json::from_str(&v)).transpose()?,
-            })
-        })
-        .collect()
+        query.query_and_then([], decode_book)?.collect()
     }
     pub fn book(&self, id: BookId) -> Result<Book> {
-        self.books()?
-            .into_iter()
-            .find(|b| b.id == id)
-            .context("书籍已被删除")
+        let mut query = self.db.prepare_cached(
+            "SELECT id,digest,format,metadata,title,filename,cover,location FROM books WHERE id=?1",
+        )?;
+        let mut rows = query.query([id.0])?;
+        decode_book(rows.next()?.context("书籍已被删除")?)
     }
     pub fn path(&self, book: &Book) -> PathBuf {
         self.paths.books().join(&book.filename)
@@ -364,6 +340,23 @@ impl Library {
             }
         }
     }
+}
+
+fn decode_book(row: &Row<'_>) -> Result<Book> {
+    Ok(Book {
+        id: BookId(row.get(0)?),
+        digest: row.get(1)?,
+        format: Format::from_extension(&row.get::<_, String>(2)?).context("书库格式无效")?,
+        metadata: serde_json::from_str(&row.get::<_, String>(3)?)?,
+        display_title: row.get(4)?,
+        filename: row.get(5)?,
+        cover: row.get(6)?,
+        location: row
+            .get::<_, Option<String>>(7)?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?,
+    })
 }
 
 fn collect_files(
