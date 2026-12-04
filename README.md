@@ -38,6 +38,8 @@ tar -xzf reader-linux-amd64.tar.gz
 
 ## 构建
 
+构建需要 Rust 1.100 或更新版本。
+
 构建开发版本：
 
 ```sh

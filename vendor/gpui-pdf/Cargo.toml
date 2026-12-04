@@ -12,7 +12,7 @@
 [package]
 edition = "2024"
 name = "gpui-pdf"
-version = "0.7.0"
+version = "0.8.3"
 build = false
 autolib = false
 autobins = false
@@ -34,8 +34,7 @@ categories = [
     "rendering",
 ]
 license = "MIT"
-repository = "https://github.com/packetThrower/zorite"
-resolver = "2"
+repository = "https://github.com/packetThrower/gpui-pdf"
 
 [package.metadata.docs.rs]
 all-features = true
@@ -68,11 +67,11 @@ required-features = ["forms"]
 version = "2.5"
 
 [dependencies.gpui]
-version = "0.3"
+version = "0.3.12"
 package = "gpui-pre"
 
 [dependencies.hayro]
-version = "0.8"
+version = "0.9"
 
 [dependencies.image]
 version = "0.25"
@@ -85,6 +84,6 @@ optional = true
 version = "0.4"
 
 [dependencies.lopdf]
-version = "0.46"
+version = "0.47"
 optional = true
 default-features = false

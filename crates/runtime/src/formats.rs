@@ -26,23 +26,28 @@ pub fn inspect(path: &Path, format: Format, fallback: &str) -> Result<(Metadata,
                 .collect();
             let first = &pdf.pages()[0];
             let scale = (240. / first.render_dimensions().0.max(1.)).min(1.);
-            let cover = hayro::render_pdf(&pdf, scale, Default::default(), Some(0..=0))
-                .and_then(|mut v| v.pop())
-                .and_then(|p| {
-                    let mut bytes = p.data_as_u8_slice().to_vec();
-                    for pixel in bytes.as_chunks_mut::<4>().0 {
-                        let alpha = 255 - pixel[3];
-                        for c in &mut pixel[..3] {
-                            *c = c.saturating_add(alpha);
-                        }
-                        pixel[3] = 255;
+            let cover = hayro::render_pdf(
+                &pdf,
+                scale,
+                Default::default(),
+                &hayro::RenderSettings::default(),
+                Some(0..=0),
+            )
+            .and_then(|mut v| v.pop())
+            .and_then(|p| {
+                let mut bytes = p.data_as_u8_slice().to_vec();
+                for pixel in bytes.as_chunks_mut::<4>().0 {
+                    let alpha = 255 - pixel[3];
+                    for c in &mut pixel[..3] {
+                        *c = c.saturating_add(alpha);
                     }
-                    let img =
-                        image::RgbaImage::from_raw(p.width().into(), p.height().into(), bytes)?;
-                    let mut out = std::io::Cursor::new(Vec::new());
-                    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
-                    Some(out.into_inner())
-                });
+                    pixel[3] = 255;
+                }
+                let img = image::RgbaImage::from_raw(p.width().into(), p.height().into(), bytes)?;
+                let mut out = std::io::Cursor::new(Vec::new());
+                img.write_to(&mut out, image::ImageFormat::Png).ok()?;
+                Some(out.into_inner())
+            });
             Ok((
                 Metadata {
                     title,

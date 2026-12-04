@@ -2,6 +2,7 @@
 name = "reader"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
 
 [workspace]
 members = ["crates/core", "crates/runtime"]
@@ -12,7 +13,7 @@ resolver = "2"
 test-support = ["gpui-kit/test-support", "reader-runtime/test-support"]
 
 [dependencies]
-gpui-kit = "=0.9.1"
+gpui-kit = "=0.12.0"
 gpui-pdf = { path = "vendor/gpui-pdf", features = ["markup"] }
 reader-core = { path = "crates/core" }
 reader-runtime = { path = "crates/runtime" }
