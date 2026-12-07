@@ -17,6 +17,7 @@ class ProductionUITests(unittest.TestCase):
             for i in range(7):
                 epub(shelf / f"book-{i}.epub", title=f"{i} 很长的中文书名与连续英文标题 " + "LongTitle" * 20)
             pdf(root / "sample.pdf")
+            pdf(root / "short-pages.pdf", page_height=140, pages=12)
             realistic_epub(root / "realistic.epub")
             bookmarked_epub(root / "bookmarks.epub")
             bookmarked_epub(root / "empty-bookmarks.epub", invalid_only=True)
@@ -28,4 +29,4 @@ class ProductionUITests(unittest.TestCase):
             ARTIFACTS.mkdir(parents=True, exist_ok=True)
             (ARTIFACTS / "ui.log").write_text(result.stdout + result.stderr)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(rust_test_count(result.stdout), 26)
+            self.assertEqual(rust_test_count(result.stdout), 27)
