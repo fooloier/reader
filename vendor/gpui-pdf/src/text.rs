@@ -9,6 +9,8 @@
 //! independent of zoom and display DPI. Matching ignores whitespace, so a quote
 //! survives the small spacing quirks of PDF text extraction.
 
+use std::ops::RangeInclusive;
+
 use hayro::hayro_interpret::font::{Glyph, GlyphRun};
 use hayro::hayro_interpret::hayro_cmap::BfString;
 use hayro::hayro_interpret::{
@@ -47,6 +49,46 @@ impl NormRect {
 pub struct NormPoint {
     pub x: f32,
     pub y: f32,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct PagePoint {
+    pub page: usize,
+    pub point: NormPoint,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DocumentSelection {
+    pub anchor: PagePoint,
+    pub head: PagePoint,
+}
+
+impl DocumentSelection {
+    pub fn pages(self) -> RangeInclusive<usize> {
+        self.anchor.page.min(self.head.page)..=self.anchor.page.max(self.head.page)
+    }
+
+    pub fn runs_on(self, page: usize, text: &PageText) -> Option<RangeInclusive<usize>> {
+        if !self.pages().contains(&page) || text.is_empty() {
+            return None;
+        }
+        let (start, end) = if self.anchor.page <= self.head.page {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        };
+        let first = if start.page == page {
+            text.nearest_run(start.point)?
+        } else {
+            0
+        };
+        let last = if end.page == page {
+            text.nearest_run(end.point)?
+        } else {
+            text.runs.len() - 1
+        };
+        Some(first.min(last)..=first.max(last))
+    }
 }
 
 /// The result of a drag selection: the selected text (as a single-line quote), which
@@ -314,7 +356,7 @@ impl PageText {
         // Map the matched byte range to the set of runs it covers (in order).
         let mut run_ids: Vec<usize> = self.owner[start..end].to_vec();
         run_ids.dedup();
-        self.group_lines(&run_ids)
+        self.group_lines(run_ids)
     }
 
     /// Every (non-overlapping) case- and whitespace-insensitive match of `needle` on
@@ -333,7 +375,7 @@ impl PageText {
             let end = start + key.len();
             let mut run_ids: Vec<usize> = self.owner[start..end].to_vec();
             run_ids.dedup();
-            out.push(self.group_lines(&run_ids));
+            out.push(self.group_lines(run_ids));
             from = end; // non-overlapping
         }
         out
@@ -341,8 +383,8 @@ impl PageText {
 
     /// Merge a set of run indices into one rect per text line (runs sharing a
     /// baseline), so a multi-line match yields one box per line.
-    fn group_lines(&self, run_ids: &[usize]) -> Vec<NormRect> {
-        let mut rects: Vec<NormRect> = run_ids.iter().map(|&i| self.runs[i].rect).collect();
+    fn group_lines(&self, run_ids: impl IntoIterator<Item = usize>) -> Vec<NormRect> {
+        let mut rects: Vec<NormRect> = run_ids.into_iter().map(|i| self.runs[i].rect).collect();
         // Reading order: top-to-bottom, then left-to-right.
         rects.sort_by(|a, b| {
             a.y.partial_cmp(&b.y)
@@ -412,13 +454,27 @@ impl PageText {
     pub fn selected_text(&self, from: NormPoint, to: NormPoint) -> Option<String> {
         let i0 = self.nearest_run(from)?;
         let i1 = self.nearest_run(to)?;
-        let raw = Self::join_runs(&self.runs[i0.min(i1)..=i0.max(i1)], true);
+        self.text_for_runs(i0.min(i1)..=i0.max(i1))
+    }
+
+    pub(crate) fn text_for_runs(&self, runs: RangeInclusive<usize>) -> Option<String> {
+        let raw = Self::join_runs(&self.runs[runs], true);
         let text = raw
             .lines()
             .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
             .collect::<Vec<_>>()
             .join("\n");
         (!text.trim().is_empty()).then_some(text)
+    }
+
+    pub(crate) fn rects_for_runs(&self, runs: RangeInclusive<usize>) -> Vec<NormRect> {
+        if self.runs[runs.clone()]
+            .iter()
+            .all(|run| run.text.trim().is_empty())
+        {
+            return Vec::new();
+        }
+        self.group_lines(runs)
     }
 
     /// Resolve a drag from `from` to `to` into a [`Selection`]: the run range between
@@ -434,8 +490,7 @@ impl PageText {
             return None;
         }
         let occurrence = self.occurrence_at(lo, &quote);
-        let ids: Vec<usize> = (lo..=hi).collect();
-        let rects = self.group_lines(&ids);
+        let rects = self.group_lines(lo..=hi);
         Some(Selection {
             quote,
             occurrence,
@@ -499,6 +554,45 @@ mod tests {
         let to = NormPoint { x: 0.22, y: 0.21 };
         assert_eq!(pt.selected_text(from, to).as_deref(), Some("Hello\nworld"));
         assert_eq!(pt.selected_text(to, from).as_deref(), Some("Hello\nworld"));
+    }
+
+    #[test]
+    fn cross_page_highlights_follow_run_order_in_both_directions() {
+        let text = PageText::new(vec![
+            run("first", 0.9, 0.8, 0.05, 0.02),
+            run("middle", 0.5, 0.4, 0.08, 0.02),
+            run("last", 0.05, 0.1, 0.05, 0.02),
+        ]);
+        let inside_middle = NormPoint { x: 0.54, y: 0.41 };
+        let first = PagePoint {
+            page: 2,
+            point: inside_middle,
+        };
+        let last = PagePoint {
+            page: 5,
+            point: inside_middle,
+        };
+        let empty = PageText::new(Vec::new());
+        let rects = |indices: &[usize]| {
+            indices
+                .iter()
+                .map(|&i| text.runs[i].rect)
+                .collect::<Vec<_>>()
+        };
+        for (anchor, head) in [(first, last), (last, first)] {
+            let selection = DocumentSelection { anchor, head };
+            let highlighted = |page| {
+                selection
+                    .runs_on(page, &text)
+                    .map(|runs| text.rects_for_runs(runs))
+            };
+            assert_eq!(highlighted(1), None);
+            assert_eq!(highlighted(2), Some(rects(&[2, 1])));
+            assert_eq!(highlighted(3), Some(rects(&[2, 1, 0])));
+            assert!(selection.runs_on(4, &empty).is_none());
+            assert_eq!(highlighted(5), Some(rects(&[1, 0])));
+            assert_eq!(highlighted(6), None);
+        }
     }
 
     #[test]
