@@ -1823,6 +1823,65 @@ fn production_epub_translation_cross_block_stale_and_dismissal() {
 }
 
 #[test]
+fn production_pdf_selection_across_pages() {
+    use gpui_kit::test::TestEventExt;
+    let mut h = Harness::new("pdf-cross-page");
+    let id = h.import("short-pages.pdf");
+    h.click(&format!("open-{}", id.0));
+    h.wait(|app, cx| matches!(&app.sessions[&id].read(cx).state, ReaderState::Pdf(pdf) if pdf.read(cx).has_page_text(2)));
+    let position = |h: &Harness, page, x: f32| {
+        h.cx.read(|cx| {
+            let ReaderState::Pdf(pdf) = &h.app.read(cx).sessions[&id].read(cx).state else {
+                unreachable!()
+            };
+            let bounds = pdf.read(cx).page_bounds(page).unwrap();
+            bounds.origin
+                + point(
+                    bounds.size.width * (x / 600.),
+                    bounds.size.height * (60. / 140.),
+                )
+        })
+    };
+    let first = position(&h, 0, 127.);
+    let third = position(&h, 2, 189.);
+    for (start, end) in [(first, third), (third, first)] {
+        h.frame(|window, cx| {
+            let viewport = window.find("pdf-reading-viewport").bounds();
+            assert!(viewport.contains(&start) && viewport.contains(&end));
+            window.drag(start, end, cx);
+        });
+        h.press("ctrl-c");
+        let text =
+            h.cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(
+            text.as_deref(),
+            Some("page 1 selectable text\nReader page 2 selectable text\nReader page 3")
+        );
+        assert_eq!(h.selection(id).text, text.unwrap());
+    }
+    h.frame(|window, cx| {
+        window.pointer_down(first, gpui_kit::MouseButton::Left, cx);
+        window.scroll(
+            "pdf-reading-viewport",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+            cx,
+        );
+    });
+    h.wait(|app, cx| matches!(&app.sessions[&id].read(cx).state, ReaderState::Pdf(pdf) if pdf.read(cx).has_page_text(11)));
+    let last = position(&h, 11, 450.);
+    h.frame(|window, cx| {
+        assert!(window.find("pdf-reading-viewport").bounds().contains(&last));
+        window.pointer_move(last, Some(gpui_kit::MouseButton::Left), cx);
+        window.pointer_up(last, gpui_kit::MouseButton::Left, cx);
+    });
+    let mut expected = String::from("page 1 selectable text");
+    for page in 2..=12 {
+        expected.push_str(&format!("\nReader page {page} selectable text"));
+    }
+    assert_eq!(h.selection(id).text, expected);
+}
+
+#[test]
 fn production_pdf_translation_release_reverse_and_close() {
     let server = TranslationServer::new();
     let mut h = Harness::new("pdf-translation");

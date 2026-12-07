@@ -55,6 +55,8 @@ use gpui::{MouseMoveEvent, deferred};
 #[cfg(feature = "markup")]
 mod text;
 #[cfg(feature = "markup")]
+use text::{DocumentSelection, PagePoint};
+#[cfg(feature = "markup")]
 pub use text::{NormPoint, NormRect, PageText, Selection, extract_page_text};
 
 /// PDF outline / table-of-contents + link extraction (always available — no deps).
@@ -598,13 +600,12 @@ pub struct PdfView {
     /// "Highlight mode": dragging over text selects + creates a highlight (markup).
     #[cfg(feature = "markup")]
     selecting: bool,
-    /// In-progress drag selection: (page, start, current) in normalized coords.
     #[cfg(feature = "markup")]
-    sel_drag: Option<(usize, NormPoint, NormPoint)>,
+    sel_drag: Option<DocumentSelection>,
     /// A finished drag outside highlight mode: text selected for ⌘C. Cleared by
     /// the next mouse-down.
     #[cfg(feature = "markup")]
-    text_sel: Option<(usize, NormPoint, NormPoint)>,
+    text_sel: Option<DocumentSelection>,
     /// Called when a drag-selection finishes, so the host stores the note (markup).
     #[cfg(feature = "markup")]
     on_create: Option<CreateHighlightFn>,
@@ -795,7 +796,11 @@ impl PdfView {
         }
         // Stale text layers would locate highlights against the old bytes.
         #[cfg(feature = "markup")]
-        self.page_text.clear();
+        {
+            self.page_text.clear();
+            self.sel_drag = None;
+            self.text_sel = None;
+        }
         self.locked = false;
         self.unlock_failed = false;
         cx.emit(PdfEvent::Ready);
@@ -1293,8 +1298,9 @@ impl PdfView {
     /// unscrolled frame, so the cursor is shifted by the scroll offset to match.
     /// (`markup` feature.)
     #[cfg(feature = "markup")]
-    fn point_to_page(&self, pos: gpui::Point<gpui::Pixels>) -> Option<(usize, NormPoint)> {
-        let probe = f32::from(pos.y) - f32::from(self.scroll.offset().y);
+    fn point_to_page(&self, pos: gpui::Point<gpui::Pixels>) -> Option<PagePoint> {
+        let scroll_y = (-self.scroll.offset().y).clamp(px(0.), self.scroll.max_offset().y);
+        let probe = f32::from(pos.y + scroll_y);
         for i in 0..self.dims.len() {
             let Some(cb) = self.scroll.bounds_for_item(i) else {
                 continue;
@@ -1304,16 +1310,37 @@ impl PdfView {
             if h > 0.0 && probe >= top && probe < top + h {
                 let left = f32::from(cb.origin.x);
                 let w = f32::from(cb.size.width).max(1.0);
-                return Some((
-                    i,
-                    NormPoint {
+                return Some(PagePoint {
+                    page: i,
+                    point: NormPoint {
                         x: ((f32::from(pos.x) - left) / w).clamp(0.0, 1.0),
                         y: ((probe - top) / h).clamp(0.0, 1.0),
                     },
-                ));
+                });
             }
         }
         None
+    }
+
+    #[cfg(feature = "markup")]
+    fn update_selection_drag(&mut self, pos: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some(mut drag) = self.sel_drag else {
+            return;
+        };
+        let Some(head) = self.point_to_page(pos) else {
+            return;
+        };
+        if head == drag.head || (self.selecting && head.page != drag.anchor.page) {
+            return;
+        }
+        if head.page != drag.head.page {
+            for page in head.page.min(drag.head.page)..=head.page.max(drag.head.page) {
+                self.ensure_page_text(page, cx);
+            }
+        }
+        drag.head = head;
+        self.sel_drag = Some(drag);
+        cx.notify();
     }
 
     /// Extract `page`'s text layer off-thread (cached), so its highlights can be
@@ -1636,8 +1663,15 @@ impl PdfView {
         let viewport_h = f32::from(self.scroll.bounds().size.height);
         let (start, end) = keep_window(&self.dims, page_width, scroll_y, viewport_h);
         #[cfg(all(feature = "markup", not(feature = "search")))]
-        self.page_text
-            .retain(|page, _| (start..=end).contains(page));
+        {
+            let selected = self
+                .sel_drag
+                .or(self.text_sel)
+                .map(DocumentSelection::pages);
+            self.page_text.retain(|page, _| {
+                (start..=end).contains(page) || selected.as_ref().is_some_and(|s| s.contains(page))
+            });
+        }
         let generation = self.generation;
 
         // Extract the text layer (off-thread, cached) for visible pages that need it:
@@ -1840,18 +1874,34 @@ impl PdfView {
     pub fn has_page_text(&self, page: usize) -> bool {
         matches!(self.page_text.get(&page), Some(TextSlot::Ready(_)))
     }
+    /// The committed selection's first page in document order and its text,
+    /// with a newline between nonempty pages. Available once all pages are ready.
     #[cfg(feature = "markup")]
     pub fn selection_snapshot(&self) -> Option<(usize, String)> {
-        let (page, a, b) = self.text_sel?;
-        let TextSlot::Ready(text) = self.page_text.get(&page)? else {
+        let selection = self.text_sel?;
+        if self.is_selection_pending() {
             return None;
-        };
-        Some((page, text.selected_text(a, b)?))
+        }
+        let mut pieces = Vec::new();
+        for page in selection.pages() {
+            let TextSlot::Ready(text) = self.page_text.get(&page)? else {
+                return None;
+            };
+            if let Some(piece) = selection
+                .runs_on(page, text)
+                .and_then(|runs| text.text_for_runs(runs))
+            {
+                pieces.push(piece);
+            }
+        }
+        (!pieces.is_empty()).then(|| (*selection.pages().start(), pieces.join("\n")))
     }
     #[cfg(feature = "markup")]
     pub fn is_selection_pending(&self) -> bool {
-        self.text_sel.is_some_and(|(page, _, _)| {
-            matches!(self.page_text.get(&page), Some(TextSlot::Loading))
+        self.text_sel.is_some_and(|selection| {
+            selection
+                .pages()
+                .any(|page| matches!(self.page_text.get(&page), Some(TextSlot::Loading)))
         })
     }
     pub fn scroll_offset(&self) -> gpui::Point<gpui::Pixels> {
@@ -2027,15 +2077,21 @@ impl Render for PdfView {
                 }
                 // Live drag feedback: the raw box in area mode, the text
                 // selection's line rects otherwise (also a finished copy selection).
-                if let Some((pg, a, b)) = self.sel_drag.or(self.text_sel)
-                    && pg == i
+                if let Some(selection) = self.sel_drag.or(self.text_sel)
+                    && selection.pages().contains(&i)
+                    && self
+                        .page_bounds(i)
+                        .is_some_and(|page| self.scroll.bounds().intersects(&page))
                 {
-                    let rects: Vec<NormRect> = if self.selecting && self.area_mode {
-                        vec![norm_rect_between(a, b)]
+                    let rects = if self.sel_drag.is_some() && self.selecting && self.area_mode {
+                        vec![norm_rect_between(
+                            selection.anchor.point,
+                            selection.head.point,
+                        )]
                     } else if let Some(TextSlot::Ready(pt)) = self.page_text.get(&i)
-                        && let Some(sel) = pt.select(a, b)
+                        && let Some(runs) = selection.runs_on(i, pt)
                     {
-                        sel.rects
+                        pt.rects_for_runs(runs)
                     } else {
                         Vec::new()
                     };
@@ -2408,10 +2464,13 @@ impl Render for PdfView {
                     {
                         this.text_sel = None;
                         cx.emit(PdfEvent::SelectionChanged);
-                        if let Some((pg, n)) = this.point_to_page(_ev.position) {
-                            this.ensure_page_text(pg, cx);
-                            this.sel_drag = Some((pg, n, n));
-                        }
+                        this.sel_drag = this.point_to_page(_ev.position).map(|anchor| {
+                            this.ensure_page_text(anchor.page, cx);
+                            DocumentSelection {
+                                anchor,
+                                head: anchor,
+                            }
+                        });
                         cx.notify();
                     }
                 }),
@@ -2524,9 +2583,7 @@ impl Render for PdfView {
                 #[cfg(feature = "markup")]
                 if secondary
                     && key == "c"
-                    && let Some((pg, a, b)) = this.text_sel
-                    && let Some(TextSlot::Ready(pt)) = this.page_text.get(&pg)
-                    && let Some(text) = pt.selected_text(a, b)
+                    && let Some((_, text)) = this.selection_snapshot()
                 {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                     return;
@@ -2551,32 +2608,39 @@ impl Render for PdfView {
         #[cfg(feature = "markup")]
         let root = root
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _window, cx| {
-                let Some((pg, start, _)) = this.sel_drag else {
-                    return;
-                };
-                if let Some((p, n)) = this.point_to_page(ev.position)
-                    && p == pg
-                {
-                    this.sel_drag = Some((pg, start, n));
-                    cx.notify();
-                }
+                this.update_selection_drag(ev.position, cx);
             }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.sel_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _ev, window, cx| {
-                    let Some((pg, a, b)) = this.sel_drag.take() else {
+                cx.listener(|this, ev: &gpui::MouseUpEvent, window, cx| {
+                    this.update_selection_drag(ev.position, cx);
+                    let Some(selection) = this.sel_drag.take() else {
                         return;
                     };
+                    let pg = selection.anchor.page;
+                    let a = selection.anchor.point;
+                    let b = selection.head.point;
                     // Require a real drag: a bare click (or tiny jitter) must not create a
                     // highlight. Threshold is in normalized page coords (~a few pixels).
                     const MIN_DRAG: f32 = 0.005;
-                    if (a.x - b.x).abs() < MIN_DRAG && (a.y - b.y).abs() < MIN_DRAG {
+                    if pg == selection.head.page
+                        && (a.x - b.x).abs() < MIN_DRAG
+                        && (a.y - b.y).abs() < MIN_DRAG
+                    {
                         cx.notify();
                         return;
                     }
                     // Outside highlight mode the drag just selects text to copy.
                     if !this.selecting {
-                        this.text_sel = Some((pg, a, b));
+                        this.text_sel = Some(selection);
                         cx.emit(PdfEvent::SelectionChanged);
                         cx.notify();
                         return;
@@ -2889,9 +2953,13 @@ impl Render for PdfView {
                                     .py(px(PAGE_PAD_Y))
                                     // Scrolling doesn't re-run render on its own; notify so
                                     // the next frame re-runs `ensure_window` + page counter.
-                                    .on_scroll(cx.listener(|_this, _ev, _window, cx| {
-                                        cx.notify();
-                                    }))
+                                    .on_scroll(cx.listener(
+                                        |_this, _ev: &gpui::ScrollEvent, _window, cx| {
+                                            #[cfg(feature = "markup")]
+                                            _this.update_selection_drag(_ev.position, cx);
+                                            cx.notify();
+                                        },
+                                    ))
                                     .children(slots),
                             )
                             .children(scrollbar)
