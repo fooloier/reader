@@ -1,306 +1,310 @@
-use super::images::BookImages;
-use gpui_kit::{
-    component::{
-        ActiveTheme,
-        text::{TextView, TextViewState, TextViewStyle},
-    },
-    prelude::*,
-    *,
+use super::{Document, Reading};
+use crate::ui;
+use nsh_base::{
+    text_view::{PartStyle, TextViewLinkPressEvent, TextViewStyles, text_view},
+    theme,
 };
-use reader_core::{EpubSettings, Location};
+use nsh_core::{
+    element::{ImageSrc, ScrollEvent, TextSelectionEvent},
+    prelude::*,
+};
+use reader_core::Location;
 use reader_runtime::epub::EpubBook;
-use std::{cell::Cell, collections::HashMap, rc::Rc, sync::Arc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    sync::Arc,
+};
 
-pub(super) enum EpubEvent {
-    Navigated,
+struct Pane {
+    book: Arc<Document>,
+    chapter: usize,
+    reader: Rc<Reading>,
+    scroll: ElementRef,
+    selectable: ElementRef,
+    tops: RefCell<Vec<Option<f32>>>,
+    origin: Cell<f32>,
+    offset: Cell<f32>,
+    width: Cell<f32>,
+    pending: Cell<Option<usize>>,
+    release: Cell<Option<Point<Points>>>,
+    images: RefCell<HashMap<String, Option<ImageSrc>>>,
 }
 
-pub struct EpubPane {
-    pub document: EpubBook,
-    pub chapter: usize,
-    pub settings: EpubSettings,
-    pub scroll: ScrollHandle,
-    texts: Vec<Entity<TextViewState>>,
-    images: Arc<HashMap<String, Arc<Image>>>,
-    image_cache: Entity<BookImages>,
-    pending: Option<usize>,
-    restore_target: Rc<Cell<Option<usize>>>,
-    restore_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    last_anchor: String,
-    navigation: u64,
-}
-
-impl EpubPane {
-    pub fn new(
-        document: EpubBook,
-        settings: EpubSettings,
-        location: Option<Location>,
-        cx: &mut Context<Self>,
-    ) -> Self {
-        let images = document
-            .images
-            .iter()
-            .map(|(key, bytes)| {
-                let format = if bytes.starts_with(b"\x89PNG") {
-                    ImageFormat::Png
-                } else if bytes.starts_with(b"\xff\xd8") {
-                    ImageFormat::Jpeg
-                } else if bytes.starts_with(b"GIF") {
-                    ImageFormat::Gif
-                } else if key.ends_with(".svg") {
-                    ImageFormat::Svg
-                } else {
-                    ImageFormat::Webp
-                };
-                (
-                    key.clone(),
-                    Arc::new(Image::from_bytes(format, bytes.clone())),
-                )
-            })
-            .collect();
-        let (chapter, block) = match location {
-            Some(Location::Epub { href, anchor }) => document
-                .destination(&format!(
-                    "{href}#{}",
-                    reader_runtime::epub::encode_component(&anchor)
-                ))
-                .unwrap_or((0, 0)),
-            _ => (0, 0),
+impl Pane {
+    fn book(&self) -> &EpubBook {
+        let Document::Epub(book) = self.book.as_ref() else {
+            unreachable!()
         };
-        let mut pane = Self {
-            document,
-            chapter,
-            settings,
-            scroll: ScrollHandle::new(),
-            texts: vec![],
-            images: Arc::new(images),
-            image_cache: BookImages::new(cx),
-            pending: Some(block),
-            restore_target: Rc::new(Cell::new(Some(block))),
-            restore_bounds: Rc::new(Cell::new(None)),
-            last_anchor: String::new(),
-            navigation: 0,
-        };
-        pane.rebuild(cx);
-        pane
+        book
     }
-    fn rebuild(&mut self, cx: &mut Context<Self>) {
-        self.image_cache.update(cx, |cache, cx| cache.clear(cx));
-        self.texts = self.document.chapters[self.chapter]
+
+    fn restore(&self) {
+        let Some(index) = self.pending.get() else {
+            return;
+        };
+        let Some(y) = self.tops.borrow().get(index).copied().flatten() else {
+            return;
+        };
+        self.scroll.scroll_to_offset(px(y.max(0.)), false);
+    }
+
+    fn current(&self) -> usize {
+        self.pending.get().unwrap_or_else(|| {
+            self.tops
+                .borrow()
+                .partition_point(|top| top.is_some_and(|top| top <= self.offset.get() + 1.))
+                .saturating_sub(1)
+        })
+    }
+
+    fn scrolled(&self, e: &ScrollEvent) {
+        let previous = self.offset.replace(e.offset.y.0);
+        if let Some(index) = self.pending.get()
+            && let Some(y) = self.tops.borrow().get(index).copied().flatten()
+            && (y.min((e.content_size.height.0 - e.size.height.0).max(0.)) - e.offset.y.0).abs()
+                < 2.
+        {
+            self.pending.set(None);
+        }
+        if (previous - e.offset.y.0).abs() > 0.5 {
+            self.invalidate();
+        }
+        self.record(self.current());
+    }
+
+    fn record(&self, index: usize) {
+        let chapter = &self.book().chapters[self.chapter];
+        let anchor = chapter
             .blocks
-            .iter()
-            .map(|b| cx.new(|cx| TextViewState::markdown(&b.markdown, cx).selectable(true)))
-            .collect();
-        self.scroll = ScrollHandle::new();
-        cx.notify();
+            .get(index)
+            .map_or_else(String::new, |block| block.anchor.clone());
+        self.reader.record(
+            self.chapter,
+            index,
+            Location::Epub {
+                href: chapter.href.clone(),
+                anchor,
+            },
+        );
     }
-    pub(super) fn selected_text(&self, cx: &App) -> Option<String> {
-        if self.texts.iter().any(|text| text.read(cx).is_selecting()) {
-            return None;
-        }
-        let text = self
-            .texts
-            .iter()
-            .map(|text| text.read(cx).selected_text())
-            .filter(|text| !text.trim().is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let text = text.trim().to_owned();
-        (!text.is_empty()).then_some(text)
-    }
-    pub(crate) fn reading_position(&self) -> (usize, usize) {
-        let chapter = &self.document.chapters[self.chapter];
-        let index = self
-            .restore_target
-            .get()
-            .or(self.pending)
-            .unwrap_or_else(|| self.scroll.top_item())
-            .min(chapter.blocks.len().saturating_sub(1));
-        (self.chapter, index)
-    }
-    pub fn location(&self) -> Location {
-        let (chapter, index) = self.reading_position();
-        let chapter = &self.document.chapters[chapter];
-        Location::Epub {
-            href: chapter.href.clone(),
-            anchor: chapter
-                .blocks
-                .get(index)
-                .map(|b| b.anchor.clone())
-                .unwrap_or_default(),
+
+    fn navigate(&self, href: &str) {
+        if let Some((chapter, block)) = self.book().destination(href) {
+            self.reader.jump(chapter, block);
         }
     }
-    pub fn navigate(&mut self, href: &str, cx: &mut Context<Self>) {
-        if let Some((chapter, block)) = self.document.destination(href) {
-            cx.emit(EpubEvent::Navigated);
-            self.navigation += 1;
-            for text in &self.texts {
-                text.update(cx, |text, cx| text.clear_selection(cx));
-            }
-            if self.chapter != chapter {
-                self.chapter = chapter;
-                self.rebuild(cx);
-            }
-            self.pending = Some(block);
-            self.restore_target.set(Some(block));
-            self.restore_bounds.set(None);
-            self.changed(cx);
-            cx.notify();
+
+    fn invalidate(&self) {
+        self.release.set(None);
+        self.reader.translation.invalidate();
+    }
+
+    fn released(&self, point: Point<Points>) {
+        if !self.reader.translation.covers(point) {
+            self.release.set(Some(point));
+            self.reader.translation.release(point);
         }
     }
-    pub fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let next = if forward {
-            (self.chapter + 1).min(self.document.chapters.len() - 1)
-        } else {
-            self.chapter.saturating_sub(1)
-        };
-        if next == self.chapter {
-            return;
-        }
-        let href = self.document.chapters[next].href.clone();
-        self.navigate(&href, cx);
-    }
-    pub fn configure(&mut self, settings: EpubSettings, cx: &mut Context<Self>) {
-        if self.settings == settings {
-            return;
-        }
-        self.navigation += 1;
-        self.pending = self.restore_target.get().or(Some(self.scroll.top_item()));
-        self.restore_target.set(self.pending);
-        self.restore_bounds.set(None);
-        self.settings = settings;
-        for text in &self.texts {
-            text.update(cx, |v, cx| v.invalidate_inline_layout(cx));
-        }
-        cx.notify();
-    }
-    fn changed(&mut self, cx: &mut Context<Self>) {
-        let location = self.location();
-        let key = format!("{location:?}");
-        if self.last_anchor != key {
-            self.last_anchor = key;
-            cx.emit(location);
-        }
+
+    fn image(&self, uri: &str) -> Option<ImageSrc> {
+        self.images
+            .borrow_mut()
+            .entry(uri.to_owned())
+            .or_insert_with(|| {
+                let bytes = self.book().images.get(uri)?;
+                if uri.to_ascii_lowercase().ends_with(".svg") {
+                    return std::str::from_utf8(bytes).ok().map(ImageSrc::svg_markup);
+                }
+                ui::decoded_image(bytes).map(|(src, _, _)| src)
+            })
+            .clone()
     }
 }
-impl EventEmitter<Location> for EpubPane {}
-impl EventEmitter<EpubEvent> for EpubPane {}
 
-impl Render for EpubPane {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(block) = self.pending.take() {
-            let entity = cx.weak_entity();
-            let navigation = self.navigation;
-            window.on_next_frame(move |_, cx| {
-                let _ = entity.update(cx, |this, cx| {
-                    if this.navigation != navigation || this.restore_target.get() != Some(block) {
-                        return;
-                    }
-                    this.scroll.scroll_to_top_of_item(block);
-                    this.changed(cx);
-                    cx.notify();
-                });
-            });
-        }
-        let owner = cx.weak_entity();
-        let children = self
-            .texts
-            .iter()
-            .enumerate()
-            .map(|(i, text)| {
-                let images = self.images.clone();
-                let cache = self.image_cache.clone();
-                let owner = owner.clone();
-                crate::controls::observed(
-                    div()
-                        .id(SharedString::from(format!("epub-block-{i}")))
-                        .w_full()
-                        .max_w(px(self.settings.width))
-                        .flex_shrink_0()
-                        .px_6()
-                        .pb(rems(self.settings.paragraph_gap))
-                        .child(
-                            TextView::new(text)
-                                .w_full()
-                                .font_family(self.settings.font.clone())
-                                .text_size(px(self.settings.size))
-                                .line_height(px(self.settings.size * self.settings.line_height))
-                                .style(
-                                    TextViewStyle::default()
-                                        .paragraph_gap(rems(self.settings.paragraph_gap)),
-                                )
-                                .image_source(move |uri| {
-                                    images
-                                        .get(uri.as_ref())
-                                        .cloned()
-                                        .map(|image| BookImages::source(&cache, image))
-                                        .unwrap_or_else(|| {
-                                            ImageSource::from(Arc::new(Image::from_bytes(
-                                                ImageFormat::Png,
-                                                vec![],
-                                            )))
-                                        })
-                                })
-                                .on_link_click(move |href, _, _, cx| {
-                                    let _ = owner.update(cx, |this, cx| this.navigate(href, cx));
-                                }),
-                        ),
-                )
-            })
-            .collect::<Vec<_>>();
-        let scroll = self.scroll.clone();
-        let target = self.restore_target.clone();
-        let previous = self.restore_bounds.clone();
-        let observer = canvas(
-            move |_, window, _| {
-                if let Some(block) = target.get()
-                    && let Some(bounds) = scroll.bounds_for_item(block)
-                    && previous.get() != Some(bounds)
-                {
-                    previous.set(Some(bounds));
-                    let scroll = scroll.clone();
-                    window.on_next_frame(move |window, _| {
-                        if target.get() == Some(block) {
-                            scroll.scroll_to_top_of_item(block);
-                            window.refresh();
-                        }
-                    });
+pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
+    let navigation = reader.navigation;
+    let chapter = computed(move || navigation.get().1);
+    let settings = reader.app.upgrade().unwrap().settings;
+    let typography = computed(move || settings.with(|s| s.epub.clone()));
+    dynamic(move || {
+        let index = chapter.get();
+        let style = typography.get();
+        let Document::Epub(epub) = book.as_ref() else {
+            unreachable!()
+        };
+        let (initial_epoch, _, jump) = navigation.get_untracked();
+        let current = reader.position.get_untracked();
+        let anchor = if current.0 == index { current.1 } else { jump };
+        let pane = Rc::new(Pane {
+            book: book.clone(),
+            chapter: index,
+            reader: reader.clone(),
+            scroll: element_ref(),
+            selectable: element_ref(),
+            tops: RefCell::new(vec![None; epub.chapters[index].blocks.len()]),
+            origin: Cell::new(0.),
+            offset: Cell::new(0.),
+            width: Cell::new(0.),
+            pending: Cell::new(Some(anchor)),
+            release: Cell::new(None),
+            images: RefCell::new(HashMap::new()),
+        });
+        pane.reader.translation.invalidate();
+        pane.record(anchor);
+        effect({
+            let p = pane.clone();
+            move || {
+                let (epoch, chapter, block) = navigation.get();
+                if epoch != initial_epoch && chapter == p.chapter {
+                    p.invalidate();
+                    p.selectable.clear_selection();
+                    p.pending.set(Some(block));
+                    p.record(block);
+                    p.restore();
                 }
-            },
-            |_, _, _, _| {},
-        )
-        .absolute()
-        .size_full();
-        let content = crate::controls::observed(
-            div()
-                .id("epub-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .flex()
-                .flex_col()
-                .items_center()
-                .py_6()
-                .bg(cx.theme().background)
-                .text_color(cx.theme().foreground)
-                .font_family(self.settings.font.clone())
-                .text_size(px(self.settings.size))
-                .line_height(relative(self.settings.line_height))
-                .on_scroll(cx.listener(|this, _, window, cx| {
-                    this.restore_target.set(None);
-                    let entity = cx.weak_entity();
-                    window.on_next_frame(move |_, cx| {
-                        let _ = entity.update(cx, |this, cx| {
-                            this.changed(cx);
-                            cx.notify();
-                        });
-                    });
-                }))
-                .children(children)
-                .when(self.texts.is_empty(), |view| {
-                    view.child("本章没有正文，可前往下一章")
-                }),
-        );
-        div().relative().size_full().child(content).child(observer)
-    }
+            }
+        });
+        let font = if style.font == ".SystemUIFont" {
+            None
+        } else {
+            Some(style.font.clone())
+        };
+        let content = nsh_core::prelude::view()
+            .w_full()
+            .max_w(px(style.width))
+            .px_6()
+            .py_4()
+            .gap(px(16. * style.paragraph_gap))
+            .selectable(true)
+            .element_ref(&pane.selectable)
+            .on_layout({
+                let p = pane.clone();
+                move |b: &Bounds<Points>| {
+                    let width = p.width.replace(b.size.width.0);
+                    if width > 0. && (width - b.size.width.0).abs() > 1. {
+                        p.pending.set(Some(p.reader.position.get_untracked().1));
+                        p.invalidate();
+                        p.selectable.clear_selection();
+                    }
+                    p.origin.set(b.origin.y.0);
+                    p.restore();
+                }
+            })
+            .on_touch({
+                let p = pane.clone();
+                move |event: &nsh_core::TouchEvent| {
+                    if let Some(point) = event.points.iter().find(|point| point.changed) {
+                        match event.phase {
+                            nsh_core::TouchPhase::Start
+                                if !p.reader.translation.covers(point.page) =>
+                            {
+                                p.invalidate()
+                            }
+                            nsh_core::TouchPhase::End => p.released(point.page),
+                            _ => {}
+                        }
+                    }
+                }
+            })
+            .on_mouse_up({
+                let p = pane.clone();
+                move |e: &nsh_core::MouseEvent| p.released(e.page_position)
+            })
+            .on_text_selection_change({
+                let p = pane.clone();
+                move |e: &TextSelectionEvent| {
+                    p.reader.translation.update(e.text.clone());
+                    if let Some(point) = p.release.get() {
+                        p.reader.translation.release(point);
+                    }
+                }
+            })
+            .children(
+                epub.chapters[index]
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, block)| {
+                        let p = pane.clone();
+                        let styles = TextViewStyles {
+                            root: Some(PartStyle(
+                                nsh_core::element::StyleRefinement::default()
+                                    .text_size(px(style.size))
+                                    .line_height(px(style.size * style.line_height))
+                                    .text_color(|| theme().foreground)
+                                    .font_family(font.clone().unwrap_or_else(|| {
+                                        theme()
+                                            .font_sans
+                                            .clone()
+                                            .unwrap_or("sans-serif".into())
+                                            .to_string()
+                                    }))
+                                    .into(),
+                            )),
+                            ..Default::default()
+                        };
+                        nsh_core::prelude::view()
+                            .test_id(&format!("epub-block-{i}"))
+                            .flex_shrink_0()
+                            .on_layout({
+                                let p = p.clone();
+                                move |b: &Bounds<Points>| {
+                                    let next = b.origin.y.0 - p.origin.get();
+                                    let previous = p.tops.borrow_mut()[i].replace(next);
+                                    if previous != Some(next) && p.pending.get() == Some(i) {
+                                        p.restore();
+                                    }
+                                }
+                            })
+                            .child(
+                                text_view()
+                                    .markdown(Some(SharedString::from(block.markdown.clone())))
+                                    .styles(styles)
+                                    .context_menu(vec![])
+                                    .on_link_press({
+                                        let p = p.clone();
+                                        move |event: &TextViewLinkPressEvent| {
+                                            p.navigate(event.url.as_ref())
+                                        }
+                                    })
+                                    .render_image(
+                                        move |img: &nsh_core::element::InContext<
+                                            nsh_base::text_view::Image,
+                                            nsh_base::text_view::TextViewImageContext,
+                                        >| {
+                                            match p.image(&img.0.src) {
+                                                Some(src) => image(src)
+                                                    .max_w(px(style.width - 48.))
+                                                    .label(SharedString::from(img.0.alt.clone()))
+                                                    .into_element(),
+                                                None => {
+                                                    ui::secondary(img.0.alt.clone()).into_element()
+                                                }
+                                            }
+                                        },
+                                    ),
+                            )
+                    }),
+            )
+            .when(epub.chapters[index].blocks.is_empty(), |view| {
+                view.child(ui::secondary("本章没有正文，可前往下一章"))
+            });
+        scroll()
+            .test_id("epub-scroll")
+            .flex_1()
+            .min_h(px(0.))
+            .element_ref(&pane.scroll)
+            .on_scroll({
+                let p = pane.clone();
+                move |e: &ScrollEvent| p.scrolled(e)
+            })
+            .child(
+                nsh_core::prelude::view()
+                    .w_full()
+                    .items_center()
+                    .child(content),
+            )
+    })
 }

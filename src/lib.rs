@@ -1,13 +1,35 @@
 pub mod app;
-mod controls;
-mod overlays;
 mod reading;
 mod settings;
 mod shelf;
-mod toolbar;
+mod ui;
 
-#[cfg(all(test, feature = "test-support"))]
-mod ui_tests;
+pub use app::ReaderApp;
+use nsh_core::prelude::*;
 
-#[cfg(all(test, feature = "test-support"))]
-mod offscreen_tests;
+#[native_module("reader/native")]
+fn native(registry: &mut Registry) {
+    registry.register::<ReaderApp>();
+}
+
+#[nsh_core::element::native_components(linux)]
+pub fn configure_text_rendering(_: &nsh_platform_linux::Components) {
+    use nsh_platform_linux::gtk4::{Settings, glib, prelude::*};
+
+    let Some(settings) = Settings::default() else {
+        return;
+    };
+    let Some(property) = settings.find_property("gtk-font-rendering") else {
+        return;
+    };
+    let value = settings.property_value(property.name());
+    if let Some((modes, current)) = glib::EnumValue::from_value(&value)
+        && current.nick() == "automatic"
+        && let Some(manual) = modes.to_value_by_nick("manual")
+    {
+        // GSK sizes its glyph cache from NSH’s unhinted metrics. Hinted ink can extend past it.
+        settings.set_gtk_xft_hinting(0);
+        settings.set_gtk_hint_font_metrics(false);
+        settings.set_property(property.name(), manual);
+    }
+}

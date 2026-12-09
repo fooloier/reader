@@ -1,14 +1,12 @@
 # 验证入口
 
-运行与证据归档使用 [verify-reader](../.agents/skills/verify-reader/SKILL.md)。功能旅程维护在其 [功能地图](../.agents/skills/verify-reader/features/README.md)，这里不重复覆盖清单。
-
-需要直接使用测试编排时，从仓库根目录运行：
+在仓库根目录执行。
 
 ```sh
-python3 tests/run.py --help
+cargo test --locked --workspace --all-targets --features test-support
 python3 tests/run.py
 ```
 
-具体参数、构建步骤和失败处理见 [run.py](run.py)；夹具见 [support.py](support.py)。界面编排入口为 [test_production.py](ui/test_production.py)，真实事件与断言在 [src/ui_tests.rs](../src/ui_tests.rs)。离屏截图场景见 [native_smoke.py](native_smoke.py)。
+`tests/run.py` 支持 `unit`、`integration` 和 `ui`。桌面用例在 Linux 的独立 Xvfb 窗口中启动生产二进制，需要 GTK 4.14 及以上、Xvfb、xdotool、xclip、ImageMagick 和 Tesseract 英文数据。测试所用书籍与应用数据在临时目录内。
 
-判断证据时区分事件交互、磁盘副作用和实际窗口渲染。测试通过只证明所执行的路径；预置状态的原生截图不证明生成该状态的用户操作。缺少环境时报告未验证及原因。
+查看 [验证技能](../.agents/skills/verify-reader/SKILL.md)的模式与证据归档说明，以及 [功能地图](../.agents/skills/verify-reader/features/README.md)。

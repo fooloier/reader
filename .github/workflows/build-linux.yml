@@ -25,9 +25,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential clang cmake pkg-config \
-            libfontconfig-dev libwayland-dev libwebkit2gtk-4.1-dev \
-            libxkbcommon-x11-dev libx11-xcb-dev libssl-dev \
-            libzstd-dev libasound2-dev libvulkan1
+            libfontconfig-dev libgtk-4-dev \
+            libssl-dev
 
       - name: 安装 Rust
         run: |
@@ -45,6 +44,8 @@ jobs:
           install -m 755 target/x86_64-unknown-linux-gnu/release/reader dist/reader-linux-amd64/reader
           strip dist/reader-linux-amd64/reader
           install -m 644 LICENSE README.md dist/reader-linux-amd64/
+          install -m 644 src/reading/pdf/LICENSE dist/reader-linux-amd64/LICENSE-PDF
+          install -m 644 src/ui/icons/LICENSE dist/reader-linux-amd64/LICENSE-LUCIDE
           tar -C dist -czf dist/reader-linux-amd64.tar.gz reader-linux-amd64
           tar -tzf dist/reader-linux-amd64.tar.gz
 

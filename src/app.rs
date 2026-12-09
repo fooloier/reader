@@ -1,75 +1,37 @@
+use crate::ui::Icon;
 use crate::{
-    controls::icon,
-    reading::{CoverImages, ReaderState, ReadingSession},
-    shelf::ShelfTable,
+    reading::{Document, Reading},
+    settings, shelf, ui,
 };
 use anyhow::Result;
-use gpui_kit::{
-    component::{
-        tab::{Tab, TabBar},
-        table::TableState,
-        *,
-    },
+use nsh_base::theme;
+use nsh_core::{
+    element::{desktop, pick_paths, set_color_scheme},
+    file_dialog::{FileFilter, OpenDialog},
     prelude::*,
-    *,
 };
-use reader_core::{Appearance, Book, BookId, Settings, ShelfLayout, Workspace};
-use reader_runtime::{AppPaths, Library, service::Service};
-use std::{collections::HashMap, path::PathBuf, time::Duration};
+use reader_core::{Appearance, Book, BookId, Format, Location, Settings, Workspace};
+use reader_runtime::{AppPaths, Library, service::Service, translation::TranslationService};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::PathBuf,
+    rc::Rc,
+    sync::Arc,
+    time::Duration,
+};
 
-actions!(
-    reader,
-    [
-        ImportFiles,
-        ImportFolder,
-        OpenSettings,
-        CloseBook,
-        Quit,
-        Previous,
-        Next
-    ]
-);
-
-pub fn init(cx: &mut App) {
-    gpui_kit::init(cx);
-    crate::shelf::init(cx);
-    let keys = if cfg!(target_os = "macos") {
-        ["cmd-o", "cmd-shift-o", "cmd-,", "cmd-w", "cmd-q"]
-    } else {
-        ["ctrl-o", "ctrl-shift-o", "ctrl-,", "ctrl-w", "ctrl-q"]
-    };
-    cx.bind_keys([
-        KeyBinding::new(keys[0], ImportFiles, Some("Reader")),
-        KeyBinding::new(keys[1], ImportFolder, Some("Reader")),
-        KeyBinding::new(keys[2], OpenSettings, Some("Reader")),
-        KeyBinding::new(keys[3], CloseBook, Some("Reader")),
-        KeyBinding::new(keys[4], Quit, Some("Reader")),
-        KeyBinding::new("left", Previous, Some("Reader && !Input")),
-        KeyBinding::new(
-            if cfg!(target_os = "macos") {
-                "cmd-shift-t"
-            } else {
-                "ctrl-shift-t"
-            },
-            crate::reading::translation::TranslateSelection,
-            Some("Reader"),
-        ),
-        KeyBinding::new("right", Next, Some("Reader && !Input")),
-        KeyBinding::new("pageup", Previous, Some("Reader && !Input")),
-        KeyBinding::new("pagedown", Next, Some("Reader && !Input")),
-    ]);
-}
-
-pub struct Boot {
-    pub books: Vec<Book>,
-    pub settings: Settings,
-    pub workspace: Workspace,
-    pub paths: AppPaths,
-    pub service: Service,
-    pub diagnostics: Vec<String>,
+struct Boot {
+    books: Vec<Book>,
+    settings: Settings,
+    workspace: Workspace,
+    paths: AppPaths,
+    service: Service,
+    diagnostics: Vec<String>,
 }
 impl Boot {
-    pub fn load(library: Library) -> Result<Self> {
+    fn load() -> Result<Self> {
+        let library = Library::open(AppPaths::native()?)?;
         Ok(Self {
             books: library.books()?,
             settings: library.settings()?,
@@ -81,614 +43,789 @@ impl Boot {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Shutdown {
-    Running,
-    Saving,
-    Saved,
-}
+/// Reader 的桌面根组件，挂载时打开本地书库并恢复工作区。
+pub struct ReaderApp;
 
-const STATUS_DURATION: Duration = Duration::from_secs(8);
-
-struct StatusMessage {
-    text: String,
-    _expiry: Task<()>,
-}
-
-pub struct ReaderApp {
-    pub books: Vec<Book>,
-    pub settings: Settings,
-    pub workspace: Workspace,
-    pub sessions: HashMap<BookId, Entity<ReadingSession>>,
-    status: Option<StatusMessage>,
-    pub busy: bool,
-    pub paths: AppPaths,
-    pub service: Service,
-    focus: FocusHandle,
-    books_requested: u64,
-    books_applied: u64,
-    _focus_lost: Subscription,
-    pub(crate) shelf_table: Entity<TableState<ShelfTable>>,
-    pub(crate) covers: Entity<CoverImages>,
-    pub(crate) settings_focus: FocusHandle,
-    pub(crate) toc_focus: FocusHandle,
-    pub(crate) shutdown: Shutdown,
-    pub(crate) sheet_subscription: Option<Subscription>,
-    pub overlay: Option<&'static str>,
-}
-
-impl ReaderApp {
-    #[cfg(all(test, feature = "test-support"))]
-    pub(crate) fn status_text(&self) -> &str {
-        self.status
-            .as_ref()
-            .map_or("", |status| status.text.as_str())
-    }
-    pub(crate) fn show_status(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
-        self.status = None;
-        let expiry = cx.background_executor().timer(STATUS_DURATION);
-        self.status = Some(StatusMessage {
-            text: text.into(),
-            _expiry: cx.spawn(async move |this, cx| {
-                expiry.await;
-                let _ = this.update(cx, |this, cx| this.clear_status(cx));
-            }),
-        });
-        cx.notify();
-    }
-    fn clear_status(&mut self, cx: &mut Context<Self>) {
-        self.status = None;
-        cx.notify();
-    }
-    pub(crate) fn step_reading(
-        &mut self,
-        forward: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.shutdown != Shutdown::Running
-            || window.has_active_sheet(cx)
-            || window.has_active_dialog(cx)
-            || window.has_focused_input(cx)
-        {
-            return;
-        }
-        if let Some(session) = self.workspace.active.and_then(|id| self.sessions.get(&id)) {
-            session.update(cx, |v, cx| v.step(forward, cx));
-        }
-    }
-    #[cfg(feature = "test-support")]
-    pub fn is_ready(&self, cx: &App) -> bool {
-        self.workspace
-            .active
-            .and_then(|id| self.sessions.get(&id))
-            .is_none_or(|session| match &session.read(cx).state {
-                ReaderState::Epub(_) => true,
-                ReaderState::Pdf(pdf) => pdf.read(cx).is_viewport_ready(),
-                _ => false,
+impl Component for ReaderApp {
+    type Props = ();
+    type Event = NoEvent;
+    fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+        let mut attributes = nsh_core::desktop::WindowAttributes::default();
+        attributes.close_on_press = Some(false);
+        attributes.min_size = Some(Some(Size::new(px(680.), px(480.))));
+        desktop::window()
+            .id("reader")
+            .title("Reader 阅读器")
+            .default_size(Size::new(px(1100.), px(800.)))
+            .attributes(attributes)
+            .content(|| match Boot::load() {
+                Ok(boot) => content(State::new(boot)).into_element(),
+                Err(error) => {
+                    desktop::current_window().on_close_press(|_| desktop::quit());
+                    text(format!("无法打开书库：{error:#}"))
+                        .p_6()
+                        .into_element()
+                }
             })
     }
+}
 
-    pub fn new(mut boot: Boot, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        if boot.settings.epub.font != ".SystemUIFont"
-            && !cx
-                .text_system()
-                .all_font_names()
-                .contains(&boot.settings.epub.font)
-        {
-            boot.settings.epub.font = ".SystemUIFont".into();
-        }
-        let focus = cx.focus_handle();
-        window.focus(&focus, cx);
-        let focus_lost = cx.on_focus_lost(window, |this, window, cx| {
-            let target = window.focus_lost_restore_target(cx).unwrap_or_else(|| {
-                if this.workspace.active.is_none()
-                    && this.settings.shelf == ShelfLayout::List
-                    && !this.books.is_empty()
-                {
-                    this.shelf_table.focus_handle(cx)
-                } else {
-                    this.focus.clone()
-                }
-            });
-            window.focus(&target, cx);
-        });
-        Theme::change(
-            match boot.settings.appearance {
-                Appearance::Light => ThemeMode::Light,
-                Appearance::Dark => ThemeMode::Dark,
-            },
-            Some(window),
-            cx,
-        );
-        let owner = cx.weak_entity();
-        let shelf_table = cx.new(|cx| {
-            TableState::new(
-                ShelfTable::new(boot.books.clone(), owner, boot.paths.cache.clone(), window),
-                window,
-                cx,
-            )
-            .col_movable(false)
-            .col_selectable(false)
-            .sortable(false)
-        });
-        cx.set_global(crate::reading::translation::Translations(
-            reader_runtime::translation::TranslationService::new(&boot.paths.cache),
-        ));
-        let mut this = Self {
-            shelf_table,
-            books: boot.books,
-            settings: boot.settings,
-            workspace: boot.workspace,
-            sessions: HashMap::new(),
-            status: None,
-            busy: false,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Panel {
+    Settings,
+    Contents,
+    Rename(BookId),
+    Delete(BookId),
+}
+
+pub(crate) struct State {
+    pub(crate) books: Signal<Vec<Book>>,
+    pub(crate) settings: Signal<Settings>,
+    pub(crate) workspace: Signal<Workspace>,
+    pub(crate) active: Memo<Option<BookId>>,
+    pub(crate) panel: Signal<Option<Panel>>,
+    pub(crate) status: Signal<Option<String>>,
+    pub(crate) busy: Signal<bool>,
+    pub(crate) saving: Signal<bool>,
+    pub(crate) paths: AppPaths,
+    pub(crate) translations: TranslationService,
+    pub(crate) reading: Signal<Option<Rc<Reading>>>,
+    pub(crate) widths: [Signal<f32>; 4],
+    documents: RefCell<HashMap<BookId, Arc<Document>>>,
+    locations: RefCell<HashMap<BookId, Location>>,
+    service: Service,
+    owner: Owner,
+    position_writes: RefCell<HashMap<BookId, nsh_core::element::Spawned<()>>>,
+    status_epoch: Cell<u64>,
+    books_requested: Cell<u64>,
+    books_applied: Cell<u64>,
+}
+
+impl State {
+    fn new(boot: Boot) -> Rc<Self> {
+        let workspace = signal(boot.workspace);
+        let app = Rc::new(Self {
+            books: signal(boot.books),
+            settings: signal(boot.settings),
+            workspace,
+            active: computed(move || workspace.get().active),
+            panel: signal(None),
+            status: signal(None),
+            busy: signal(false),
+            saving: signal(false),
+            reading: signal(None),
+            widths: [96., 340., 240., 120.].map(signal),
+            documents: RefCell::new(HashMap::new()),
+            locations: RefCell::new(HashMap::new()),
+            translations: translations(&boot.paths),
             paths: boot.paths,
             service: boot.service,
-            books_requested: 0,
-            books_applied: 0,
-            focus,
-            _focus_lost: focus_lost,
-            covers: CoverImages::new(cx),
-            settings_focus: cx.focus_handle().tab_stop(true),
-            toc_focus: cx.focus_handle().tab_stop(true),
-            shutdown: Shutdown::Running,
-            sheet_subscription: None,
-            overlay: None,
-        };
+            owner: Owner::current(),
+            position_writes: RefCell::new(HashMap::new()),
+            status_epoch: Cell::new(0),
+            books_requested: Cell::new(0),
+            books_applied: Cell::new(0),
+        });
+        let settings = app.settings;
+        effect(move || {
+            set_color_scheme(match settings.get().appearance {
+                Appearance::Light => nsh_core::platform::Appearance::Light,
+                Appearance::Dark => nsh_core::platform::Appearance::Dark,
+            });
+        });
         if !boot.diagnostics.is_empty() {
-            this.show_status(boot.diagnostics.join("；"), cx);
+            app.message(boot.diagnostics.join("；"));
         }
-        for id in this.workspace.tabs.clone() {
-            this.create_session(id, cx);
-        }
-        this.activate_reading(cx);
-        let owner = cx.weak_entity();
-        window.on_window_should_close(cx, move |window, cx| {
-            let _ = owner.update(cx, |this, cx| this.begin_shutdown(window, cx));
-            false
+        app
+    }
+
+    pub(crate) fn message(self: &Rc<Self>, message: impl Into<String>) {
+        self.status.set(Some(message.into()));
+        let epoch = self.status_epoch.get() + 1;
+        self.status_epoch.set(epoch);
+        let app = self.clone();
+        set_timeout(Duration::from_secs(8), move || {
+            if app.status_epoch.get() == epoch {
+                app.status.set(None);
+            }
         });
-        this
     }
-    fn activate_reading(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = self.workspace.active.and_then(|id| self.sessions.get(&id)) {
-            session.update(cx, |session, cx| session.activate(cx));
-        }
+
+    pub(crate) fn book(&self, id: BookId) -> Option<Book> {
+        self.books
+            .with_untracked(|books| books.iter().find(|book| book.id == id).cloned())
     }
-    fn deactivate_reading(&mut self, cx: &mut Context<Self>) {
-        if let Some(session) = self.workspace.active.and_then(|id| self.sessions.get(&id)) {
-            session.update(cx, |session, cx| session.deactivate(cx));
-        }
+
+    pub(crate) fn location(&self, book: &Book) -> Option<Location> {
+        self.locations
+            .borrow()
+            .get(&book.id)
+            .cloned()
+            .or_else(|| book.location.clone())
     }
-    pub(crate) fn create_session(&mut self, id: BookId, cx: &mut Context<Self>) {
-        if self.sessions.contains_key(&id) {
+
+    pub(crate) fn record(self: &Rc<Self>, id: BookId, location: Location) {
+        if self.saving.get_untracked() || self.book(id).is_none() {
             return;
         }
-        if let Some(book) = self.books.iter().find(|b| b.id == id).cloned() {
-            let session = cx.new(|cx| {
-                ReadingSession::new(
-                    book,
-                    self.paths.clone(),
-                    self.settings.clone(),
-                    self.service.clone(),
-                    cx,
-                )
-            });
-            self.sessions.insert(id, session);
-        }
-    }
-    pub fn open_book(&mut self, id: BookId, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shutdown != Shutdown::Running || !self.books.iter().any(|book| book.id == id) {
+        if self.locations.borrow().get(&id) == Some(&location) {
             return;
         }
-        window.focus(&self.focus, cx);
-        self.create_session(id, cx);
-        self.deactivate_reading(cx);
-        self.workspace.open(id);
-        self.activate_reading(cx);
-        self.persist_workspace(cx);
-        let revision = self.request_books();
-        let job = self.service.submit(move |library| {
-            library.record_open(id)?;
-            library.books()
-        });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(books) => this.apply_books(revision, books, cx),
-                    Err(error) => this.show_status(format!("更新书架失败：{error}"), cx),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-    fn retry_restored_session(&mut self, id: BookId, cx: &mut Context<Self>) {
-        let Some(session) = self.sessions.get(&id) else {
-            return;
-        };
-        let retry = match &session.read(cx).state {
-            ReaderState::Failed(_) | ReaderState::Loading => true,
-            ReaderState::Pdf(pdf) => {
-                let pdf = pdf.read(cx);
-                pdf.load_error().is_some() || (pdf.page_count() == 0 && !pdf.is_locked())
-            }
-            ReaderState::Epub(_) => false,
-        };
-        if retry {
-            self.sessions.remove(&id);
-            self.create_session(id, cx);
-            if self.workspace.active == Some(id) {
-                self.activate_reading(cx);
-            }
-        }
-    }
-    pub(crate) fn request_books(&mut self) -> u64 {
-        self.books_requested += 1;
-        self.books_requested
-    }
-    pub(crate) fn apply_books(
-        &mut self,
-        revision: u64,
-        mut books: Vec<Book>,
-        cx: &mut Context<Self>,
-    ) {
-        if revision > self.books_applied {
-            let locations = self
-                .books
-                .iter()
-                .map(|book| (book.id, &book.location))
-                .collect::<HashMap<_, _>>();
-            for book in &mut books {
-                if let Some(location) = locations.get(&book.id) {
-                    book.location.clone_from(location);
-                }
-            }
-            self.books_applied = revision;
-            self.books = books;
-            self.sync_shelf(cx);
-        }
-    }
-    pub fn close_book(&mut self, id: BookId, window: &mut Window, cx: &mut Context<Self>) {
-        window.focus(&self.focus, cx);
-        self.retire_session(id, window, cx);
-        self.workspace.close(id);
-        self.activate_reading(cx);
-        self.persist_workspace(cx);
-        cx.notify();
-    }
-    pub(crate) fn retire_session(
-        &mut self,
-        id: BookId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(session) = self.sessions.remove(&id) {
-            session.update(cx, |v, cx| v.close(window, cx));
-            let position = session.read(cx).position.clone();
-            if let Some(book) = self.books.iter_mut().find(|book| book.id == id) {
-                book.location = position.clone();
-            }
-            if let Some(position) = position {
-                let job = self
-                    .service
-                    .submit(move |library| library.save_location(id, &position));
-                self.report(job, cx);
-            }
-        }
-    }
-    pub(crate) fn begin_shutdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.shutdown != Shutdown::Running {
-            return;
-        }
-        self.shutdown = Shutdown::Saving;
-        window.close_dialog(cx);
-        window.close_sheet(cx);
-        for id in self.sessions.keys().copied().collect::<Vec<_>>() {
-            self.retire_session(id, window, cx);
-        }
-        let positions = self
-            .books
-            .iter()
-            .filter_map(|book| book.location.clone().map(|p| (book.id, p)))
-            .collect::<Vec<_>>();
-        let workspace = self.workspace.clone();
-        let settings = self.settings.clone();
-        let job = self.service.submit(move |library| {
-            let existing = library.books()?;
-            for (id, position) in positions {
-                if existing.iter().any(|b| b.id == id) {
-                    library.save_location(id, &position)?;
-                }
-            }
-            library.save_settings(&settings)?;
-            library.save_workspace(&workspace)
-        });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(()) => {
-                        this.shutdown = Shutdown::Saved;
-                        cx.quit();
-                    }
-                    Err(error) => {
-                        this.shutdown = Shutdown::Running;
-                        this.show_status(
-                            format!("退出保存失败：{error}。请检查数据目录后重试退出。"),
-                            cx,
-                        );
-                        for id in this.workspace.tabs.clone() {
-                            this.create_session(id, cx);
-                        }
+        self.locations.borrow_mut().insert(id, location.clone());
+        let app = self.clone();
+        let task = self.owner.run(|| {
+            spawn(async move {
+                timer(Duration::from_millis(350)).await;
+                app.position_writes.borrow_mut().remove(&id);
+                if !app.saving.get_untracked() {
+                    let result = app
+                        .service
+                        .submit(move |lib| lib.save_location(id, &location))
+                        .await;
+                    if let Err(error) = result {
+                        app.message(format!("无法保存阅读位置：{error}"));
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            })
+        });
+        if let Some(previous) = self.position_writes.borrow_mut().insert(id, task) {
+            previous.cancel();
+        }
     }
-    fn persist_workspace(&mut self, cx: &mut Context<Self>) {
-        let workspace = self.workspace.clone();
-        let job = self
-            .service
-            .submit(move |library| library.save_workspace(&workspace));
-        self.report(job, cx);
-    }
-    pub fn report(
-        &mut self,
-        job: impl Future<Output = Result<()>> + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        cx.spawn(async move |this, cx| {
-            if let Err(e) = job.await {
-                let _ = this.update(cx, |this, cx| {
-                    this.show_status(format!("操作失败：{e}"), cx);
-                });
+
+    fn report(self: &Rc<Self>, job: impl Future<Output = Result<()>> + 'static) {
+        let app = self.clone();
+        spawn(async move {
+            if let Err(error) = job.await {
+                app.message(format!("操作失败：{error}"));
             }
-        })
-        .detach();
+        });
     }
-    pub fn update_settings(
-        &mut self,
-        settings: Settings,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings = settings;
-        Theme::change(
-            match self.settings.appearance {
-                Appearance::Light => ThemeMode::Light,
-                Appearance::Dark => ThemeMode::Dark,
-            },
-            Some(window),
-            cx,
+
+    fn persist_workspace(self: &Rc<Self>) {
+        let workspace = self.workspace.get_untracked();
+        self.report(
+            self.service
+                .submit(move |lib| lib.save_workspace(&workspace)),
         );
-        for session in self.sessions.values() {
-            session.update(cx, |v, cx| v.configure(&self.settings, cx));
-        }
-        let settings = self.settings.clone();
-        let job = self
-            .service
-            .submit(move |library| library.save_settings(&settings));
-        self.report(job, cx);
-        cx.notify();
     }
-    pub(crate) fn choose_import(&mut self, folder: bool, cx: &mut Context<Self>) {
-        if self.busy || self.shutdown != Shutdown::Running {
+
+    fn request_books(&self) -> u64 {
+        let revision = self.books_requested.get() + 1;
+        self.books_requested.set(revision);
+        revision
+    }
+
+    fn show_books(&self, revision: u64, books: Vec<Book>) {
+        if revision > self.books_applied.get() {
+            self.books_applied.set(revision);
+            self.books.set(books);
+        }
+    }
+
+    pub(crate) fn open(self: &Rc<Self>, id: BookId) {
+        if self.saving.get_untracked() || self.book(id).is_none() {
             return;
         }
-        let prompt = cx.prompt_for_paths(PathPromptOptions {
-            files: !folder,
-            directories: folder,
-            multiple: true,
-            prompt: Some(
-                if folder {
-                    "导入文件夹"
-                } else {
-                    "导入 PDF 或 EPUB"
-                }
-                .into(),
-            ),
-        });
-        cx.spawn(async move |this, cx| match prompt.await {
-            Ok(Ok(Some(paths))) => {
-                let _ = this.update(cx, |this, cx| this.import(paths, cx));
-            }
-            Ok(Ok(None)) => {}
-            error => {
-                let _ = this.update(cx, |this, cx| {
-                    this.show_status(format!("无法打开文件选择器：{error:?}"), cx);
-                });
-            }
-        })
-        .detach();
-    }
-    pub fn import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
-        if self.busy || self.shutdown != Shutdown::Running {
-            return;
-        }
-        self.busy = true;
-        self.show_status("正在导入书籍…", cx);
+        self.panel.set(None);
+        self.workspace.update(|ws| ws.open(id));
+        self.persist_workspace();
         let revision = self.request_books();
-        let job = self.service.submit(move |library| {
-            let results = library.import(&paths);
-            Ok((results, library.books()?))
+        let job = self.service.submit(move |lib| {
+            lib.record_open(id)?;
+            lib.books()
         });
-        cx.spawn(async move |this, cx| {
-            let result = job.await;
-            let _ = this.update(cx, |this, cx| {
-                this.busy = false;
-                match result {
-                    Ok((results, books)) => {
-                        this.apply_books(revision, books, cx);
-                        let imported = results.iter().filter(|r| r.status == "imported").count();
-                        let mut restored = 0;
-                        for id in results.iter().filter(|r| r.status == "restored").filter_map(|r| r.id) {
-                            restored += 1;
-                            this.retry_restored_session(id, cx);
-                        }
-                        let recovery = if restored > 0 {
-                            format!("，已恢复 {restored} 本")
-                        } else {
-                            String::new()
-                        };
-                        let duplicates = results.iter().filter(|r| r.status == "duplicate").count();
-                        let skipped = results.iter().filter(|r| r.status == "skipped").count();
-                        let failures = results
-                            .iter()
-                            .filter(|r| r.status == "failed")
-                            .filter_map(|r| {
-                                r.error
-                                    .as_ref()
-                                    .map(|e| format!("{}：{e}", r.path.display()))
-                            })
-                            .collect::<Vec<_>>();
-                        this.show_status(format!(
-                            "已导入 {imported} 本{recovery}，跳过 {duplicates} 本重复书籍及 {skipped} 项非书籍或嵌套链接，失败 {} 项。{}",
-                            failures.len(),
-                            failures.join("；")
-                        ), cx);
-                    }
-                    Err(e) => this.show_status(format!("导入失败：{e}"), cx),
+        let app = self.clone();
+        spawn(async move {
+            match job.await {
+                Ok(books) => app.show_books(revision, books),
+                Err(error) => app.message(format!("更新书架失败：{error}")),
+            }
+        });
+    }
+
+    pub(crate) fn activate(self: &Rc<Self>, id: Option<BookId>) {
+        self.panel.set(None);
+        self.workspace.update(|ws| ws.active = id);
+        self.persist_workspace();
+    }
+
+    fn close(self: &Rc<Self>, id: BookId) {
+        self.panel.set(None);
+        self.workspace.update(|ws| ws.close(id));
+        self.documents.borrow_mut().remove(&id);
+        if let Some(task) = self.position_writes.borrow_mut().remove(&id) {
+            task.cancel();
+        }
+        self.persist_workspace();
+        if let Some(location) = self.locations.borrow().get(&id).cloned() {
+            self.report(
+                self.service
+                    .submit(move |lib| lib.save_location(id, &location)),
+            );
+        }
+    }
+
+    pub(crate) fn configure(self: &Rc<Self>, change: impl FnOnce(&mut Settings)) {
+        self.settings.update(change);
+        let settings = self.settings.get_untracked();
+        self.report(self.service.submit(move |lib| lib.save_settings(&settings)));
+    }
+
+    pub(crate) fn choose_import(self: &Rc<Self>, folder: bool) {
+        if self.busy.get_untracked()
+            || self.saving.get_untracked()
+            || self.panel.get_untracked().is_some()
+        {
+            return;
+        }
+        self.busy.set(true);
+        let prompt = if folder {
+            OpenDialog::folders().title("导入文件夹")
+        } else {
+            OpenDialog::files()
+                .title("导入 PDF 或 EPUB")
+                .filter(FileFilter::new("PDF / EPUB", ["pdf", "epub"]))
+        };
+        let app = self.clone();
+        spawn(async move {
+            match pick_paths(prompt.multiple(true).button_label("导入")).await {
+                Ok(Some(paths)) if !paths.is_empty() && !app.saving.get_untracked() => {
+                    app.import(paths).await
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                Ok(_) => {}
+                Err(error) => app.message(format!("无法打开文件选择器：{error:?}")),
+            }
+            app.busy.set(false);
+        });
+    }
+
+    async fn import(self: &Rc<Self>, paths: Vec<PathBuf>) {
+        self.message("正在导入书籍…");
+        let revision = self.request_books();
+        match self
+            .service
+            .submit(move |lib| {
+                let outcomes = lib.import(&paths);
+                Ok((outcomes, lib.books()?))
+            })
+            .await
+        {
+            Ok((outcomes, books)) => {
+                self.show_books(revision, books);
+                let count = |status| outcomes.iter().filter(|r| r.status == status).count();
+                let failures = outcomes
+                    .iter()
+                    .filter_map(|r| {
+                        r.error
+                            .as_ref()
+                            .map(|e| format!("{}：{e}", r.path.display()))
+                    })
+                    .collect::<Vec<_>>();
+                for id in outcomes
+                    .iter()
+                    .filter(|r| r.status == "restored")
+                    .filter_map(|r| r.id)
+                {
+                    self.documents.borrow_mut().remove(&id);
+                    if self.active.get_untracked() == Some(id) {
+                        reload(self.clone(), Some(id));
+                    }
+                }
+                self.message(format!(
+                    "已导入 {} 本，已恢复 {} 本，跳过 {} 本重复书籍及 {} 项非书籍或嵌套链接，失败 {} 项。{}",
+                    count("imported"), count("restored"), count("duplicate"), count("skipped"), count("failed"), failures.join("；")
+                ));
+            }
+            Err(error) => self.message(format!("导入失败：{error}")),
+        }
+    }
+
+    pub(crate) fn rename(self: &Rc<Self>, id: BookId, title: String) {
+        let revision = self.request_books();
+        let job = self.service.submit(move |lib| {
+            lib.rename(id, &title)?;
+            lib.books()
+        });
+        let app = self.clone();
+        spawn(async move {
+            match job.await {
+                Ok(books) => {
+                    app.show_books(revision, books);
+                    app.panel.set(None);
+                }
+                Err(error) => app.message(format!("重命名失败：{error}")),
+            }
+        });
+    }
+
+    pub(crate) fn delete(self: &Rc<Self>, id: BookId) {
+        let revision = self.request_books();
+        let job = self.service.submit(move |lib| {
+            lib.delete(id)?;
+            lib.books()
+        });
+        let app = self.clone();
+        spawn(async move {
+            match job.await {
+                Ok(books) => {
+                    app.locations.borrow_mut().remove(&id);
+                    app.close(id);
+                    app.show_books(revision, books);
+                }
+                Err(error) => app.message(format!("删除失败：{error}")),
+            }
+        });
+    }
+
+    fn quit(self: &Rc<Self>) {
+        if self.saving.get_untracked() {
+            return;
+        }
+        self.saving.set(true);
+        self.panel.set(None);
+        let settings = self.settings.get_untracked();
+        let workspace = self.workspace.get_untracked();
+        let locations = self.locations.borrow().clone();
+        let app = self.clone();
+        let job = self.service.submit(move |lib| {
+            for book in lib.books()? {
+                if let Some(location) = locations.get(&book.id) {
+                    lib.save_location(book.id, location)?;
+                }
+            }
+            lib.save_settings(&settings)?;
+            lib.save_workspace(&workspace)
+        });
+        spawn(async move {
+            match job.await {
+                Ok(()) => desktop::quit(),
+                Err(error) => {
+                    desktop::cancel_quit_request();
+                    app.saving.set(false);
+                    app.message(format!("退出保存失败：{error}。请检查数据目录后重试退出。"));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn toggle_panel(&self, panel: Panel) {
+        self.panel.update(|open| {
+            *open = if open.as_ref() == Some(&panel) {
+                None
+            } else {
+                Some(panel)
+            }
+        });
     }
 }
-impl Render for ReaderApp {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.shutdown != Shutdown::Running {
-            return div()
-                .size_full()
-                .flex()
+
+fn translations(paths: &AppPaths) -> TranslationService {
+    #[cfg(feature = "test-support")]
+    if let Ok(endpoint) = std::env::var("READER_TEST_TRANSLATION_ENDPOINT") {
+        return TranslationService::local(&paths.cache, endpoint);
+    }
+    TranslationService::new(&paths.cache)
+}
+
+fn reload(app: Rc<State>, id: Option<BookId>) {
+    app.reading.set(None);
+    let Some(book) = id.and_then(|id| app.book(id)) else {
+        return;
+    };
+    if let Some(doc) = app.documents.borrow().get(&book.id).cloned() {
+        app.reading.set(Some(Reading::new(&app, book, Ok(doc))));
+        return;
+    }
+    let path = app.paths.books().join(&book.filename);
+    let format = book.format;
+    let job = blocking(move || Document::open(format, &path).map(Arc::new));
+    spawn(async move {
+        let result = job.await.map_err(anyhow::Error::from).and_then(|doc| doc);
+        if app.active.get_untracked() != Some(book.id) {
+            return;
+        }
+        if let Ok(doc) = &result {
+            app.documents.borrow_mut().insert(book.id, doc.clone());
+        }
+        app.reading.set(Some(Reading::new(&app, book, result)));
+    });
+}
+
+fn content(app: Rc<State>) -> impl IntoElement {
+    let owner = app.clone();
+    effect(move || reload(owner.clone(), owner.active.get()));
+    desktop::set_quit_mode(nsh_core::desktop::QuitMode::Explicit);
+    desktop::on_quit_request({
+        let app = app.clone();
+        move || app.quit()
+    });
+    desktop::current_window().on_close_press({
+        let app = app.clone();
+        move |_| app.quit()
+    });
+    shortcuts(app.clone());
+    #[cfg(target_os = "macos")]
+    macos_menu(app.clone());
+
+    let workspace = app.workspace;
+    let active = app.active;
+    let books = app.books;
+    let tabs = computed(move || {
+        let books = books.get();
+        workspace.with(|ws| {
+            ws.tabs
+                .iter()
+                .filter_map(|id| {
+                    let book = books.iter().find(|book| book.id == *id)?;
+                    Some((*id, book.display_title.clone()))
+                })
+                .collect::<Vec<_>>()
+        })
+    });
+    let reading = app.reading;
+    let panel = app.panel;
+    let status = app.status;
+    let saving = app.saving;
+    let width = signal(1100.);
+    view()
+        .flex_1()
+        .min_w(px(680.))
+        .min_h(px(480.))
+        .bg(|| theme().background)
+        .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
+        .child(
+            scroll().horizontal().flex_shrink_0().h(px(42.)).child(
+                nsh_base::tabs()
+                    .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .px_3()
+                    .py_1()
+                    .test_id("book-tabs")
+                    .child(
+                        ui::tab("shelf-tab", "书架", {
+                            let app = app.clone();
+                            move || app.activate(None)
+                        })
+                        .selected(move || active.get().is_none()),
+                    )
+                    .child(dynamic({
+                        let app = app.clone();
+                        move || {
+                            tabs.get()
+                                .into_iter()
+                                .map(|(id, title)| {
+                                    let close_title = format!("关闭《{title}》");
+                                    let app = app.clone();
+                                    view()
+                                        .group()
+                                        .flex_row()
+                                        .items_center()
+                                        .rounded(|| theme().radius)
+                                        .bg(move || {
+                                            if active.get() == Some(id) {
+                                                theme().accent
+                                            } else {
+                                                theme().background
+                                            }
+                                        })
+                                        .hover(|s| s.bg(|| theme().muted))
+                                        .child(
+                                            ui::tab(&format!("tab-{}", id.0), title, {
+                                                let app = app.clone();
+                                                move || app.activate(Some(id))
+                                            })
+                                            .pr_1()
+                                            .selected(move || active.get() == Some(id)),
+                                        )
+                                        .child(
+                                            ui::tool(
+                                                &format!("close-{}", id.0),
+                                                close_title,
+                                                || Icon::Close,
+                                                move || app.close(id),
+                                            )
+                                            .w_6()
+                                            .h_6()
+                                            .mr_1()
+                                            .opacity(0.)
+                                            .group_hover(|s| s.opacity(1.))
+                                            .focus_visible(|s| s.opacity(1.)),
+                                        )
+                                })
+                                .collect::<Vec<_>>()
+                        }
+                    })),
+            ),
+        )
+        .child(toolbar(app.clone()))
+        .child(
+            view()
+                .z_index(-1)
+                .flex_row()
+                .flex_1()
+                .min_h(px(0.))
+                .child(view().flex_1().min_w(px(0.)).child(dynamic({
+                    let app = app.clone();
+                    move || match active.get() {
+                        None => shelf::view(app.clone(), width).into_element(),
+                        Some(_) => match reading.get() {
+                            Some(reader) => reader.view().into_element(),
+                            None => ui::secondary("正在打开书籍…").p_6().into_element(),
+                        },
+                    }
+                })))
+                .child(dynamic({
+                    let app = app.clone();
+                    move || match panel.get() {
+                        Some(Panel::Settings) => Some(settings::view(app.clone()).into_element()),
+                        Some(Panel::Contents) => reading
+                            .get()
+                            .map(|session| session.contents(app.clone()).into_element()),
+                        Some(Panel::Rename(id)) => {
+                            shelf::rename_dialog(app.clone(), id).map(|value| value.into_element())
+                        }
+                        Some(Panel::Delete(id)) => {
+                            shelf::delete_dialog(app.clone(), id).map(|value| value.into_element())
+                        }
+                        None => None,
+                    }
+                })),
+        )
+        .child(when(move || status.get().is_some(), {
+            let app = app.clone();
+            move || {
+                ui::toolbar()
+                    .child(
+                        ui::label(move || status.get().unwrap_or_default())
+                            .flex_1()
+                            .app_class("line-clamp-3")
+                            .test_id("app-status"),
+                    )
+                    .child(ui::action("dismiss-status", "关闭", {
+                        let app = app.clone();
+                        move || app.status.set(None)
+                    }))
+            }
+        }))
+        .child(when(saving, || {
+            view()
+                .absolute()
+                .inset_0()
                 .items_center()
                 .justify_center()
-                .bg(cx.theme().background)
-                .text_color(cx.theme().foreground)
-                .child("正在保存阅读位置和设置，请稍候…")
-                .into_any_element();
-        }
-        let selected = self
-            .workspace
-            .active
-            .and_then(|id| self.workspace.tabs.iter().position(|b| *b == id))
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let mut tabs = vec![Tab::new().label("书架").aria_label("书架")];
-        for id in &self.workspace.tabs {
-            if let Some(book) = self.books.iter().find(|b| b.id == *id) {
-                let id = *id;
-                tabs.push(
-                    Tab::new().label(book.display_title.clone()).suffix(
-                        icon(
-                            SharedString::from(format!("close-{}", id.0)),
-                            IconName::Close,
-                            format!("关闭《{}》", book.display_title),
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.close_book(id, window, cx);
-                            },
-                        )),
-                    ),
-                );
-            }
-        }
-        let content =
-            if let Some(session) = self.workspace.active.and_then(|id| self.sessions.get(&id)) {
-                session.clone().into_any_element()
-            } else {
-                self.shelf(window, cx).into_any_element()
-            };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(cx.theme().background)
-            .text_color(cx.theme().foreground)
-            .track_focus(&self.focus)
-            .key_context("Reader")
-            .on_action(cx.listener(|this, _: &ImportFiles, _, cx| this.choose_import(false, cx)))
-            .on_action(cx.listener(|this, _: &ImportFolder, _, cx| this.choose_import(true, cx)))
-            .on_action(
-                cx.listener(|this, _: &OpenSettings, window, cx| this.settings_sheet(window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &CloseBook, window, cx| {
-                if let Some(id) = this.workspace.active {
-                    this.close_book(id, window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &Quit, window, cx| this.begin_shutdown(window, cx)))
-            .on_action(
-                cx.listener(|this, _: &Previous, window, cx| this.step_reading(false, window, cx)),
-            )
-            .on_action(cx.listener(
-                |this, _: &crate::reading::translation::TranslateSelection, _, cx| {
-                    if let Some(session) =
-                        this.workspace.active.and_then(|id| this.sessions.get(&id))
-                    {
-                        session
-                            .read(cx)
-                            .translation
-                            .clone()
-                            .update(cx, |overlay, cx| overlay.begin(cx));
+                .bg(|| theme().background)
+                .child(ui::label("正在保存阅读位置和设置，请稍候…"))
+        }))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_menu(app: Rc<State>) {
+    use nsh_core::{desktop::MenuRole, element::desktop::MenuItem};
+    desktop::set_application_menu(vec![
+        MenuItem::submenu(
+            "Reader",
+            [
+                MenuItem::new("设置…").shortcut("mod+,").on_select({
+                    let app = app.clone();
+                    move || app.toggle_panel(Panel::Settings)
+                }),
+                MenuItem::separator(),
+                MenuItem::role(MenuRole::Quit),
+            ],
+        ),
+        MenuItem::submenu(
+            "文件",
+            [
+                MenuItem::new("导入文件…").shortcut("mod+o").on_select({
+                    let app = app.clone();
+                    move || app.choose_import(false)
+                }),
+                MenuItem::new("导入文件夹…")
+                    .shortcut("mod+shift+o")
+                    .on_select({
+                        let app = app.clone();
+                        move || app.choose_import(true)
+                    }),
+                MenuItem::new("关闭当前标签").shortcut("mod+w").on_select({
+                    let app = app.clone();
+                    move || {
+                        if let Some(id) = app.active.get_untracked() {
+                            app.close(id);
+                        }
                     }
-                },
-            ))
-            .on_action(
-                cx.listener(|this, _: &Next, window, cx| this.step_reading(true, window, cx)),
-            )
-            .child(
-                TabBar::new("book-tabs")
-                    .selected_index(selected)
-                    .children(tabs)
-                    .on_click(cx.listener(|this, index, window, cx| {
-                        window.focus(&this.focus, cx);
-                        this.deactivate_reading(cx);
-                        this.workspace.active = if *index == 0 {
-                            None
-                        } else {
-                            this.workspace.tabs.get(index - 1).copied()
-                        };
-                        this.activate_reading(cx);
-                        this.persist_workspace(cx);
-                        cx.notify();
-                    })),
-            )
-            .child(self.toolbar(cx))
-            .child(div().flex_1().min_h_0().child(content))
-            .when_some(self.status.as_ref(), |view, status| {
-                view.child(
-                    h_flex()
-                        .flex_shrink_0()
-                        .px_4()
-                        .py_2()
-                        .gap_2()
-                        .child(crate::controls::observed(
-                            div()
-                                .id("app-status")
-                                .role(Role::Status)
-                                .aria_label(status.text.clone())
-                                .flex_1()
-                                .min_w_0()
-                                .text_sm()
-                                .max_h_24()
-                                .overflow_hidden()
-                                .child(status.text.clone()),
-                        ))
-                        .child(
-                            icon("dismiss-status", IconName::Close, "关闭状态消息")
-                                .on_click(cx.listener(|this, _, _, cx| this.clear_status(cx))),
-                        ),
-                )
-            })
-            .into_any_element()
+                }),
+            ],
+        ),
+        MenuItem::submenu(
+            "编辑",
+            [
+                MenuRole::Undo,
+                MenuRole::Redo,
+                MenuRole::Cut,
+                MenuRole::Copy,
+                MenuRole::Paste,
+                MenuRole::SelectAll,
+            ]
+            .map(MenuItem::role),
+        ),
+        MenuItem::submenu(
+            "显示",
+            [
+                MenuItem::new("切换明暗主题").on_select({
+                    let app = app.clone();
+                    move || settings::toggle_theme(&app)
+                }),
+                MenuItem::role(MenuRole::ToggleFullScreen),
+            ],
+        ),
+        MenuItem::submenu(
+            "窗口",
+            [
+                MenuItem::role(MenuRole::Minimize),
+                MenuItem::role(MenuRole::Zoom),
+            ],
+        ),
+    ]);
+}
+
+fn shortcuts(app: Rc<State>) {
+    #[derive(Clone, Copy)]
+    enum Command {
+        ImportFiles,
+        ImportFolder,
+        Settings,
+        CloseTab,
+        Dismiss,
+        Previous,
+        Next,
+        Translate,
+        Copy,
     }
+    use Command::*;
+    for (key, command) in [
+        ("mod+o", ImportFiles),
+        ("mod+shift+o", ImportFolder),
+        ("mod+,", Settings),
+        ("mod+w", CloseTab),
+        ("escape", Dismiss),
+        ("left", Previous),
+        ("pageup", Previous),
+        ("right", Next),
+        ("pagedown", Next),
+        ("mod+shift+t", Translate),
+        ("mod+c", Copy),
+    ] {
+        let app = app.clone();
+        on_key(key, move |_| {
+            if app.saving.get_untracked() {
+                return;
+            }
+            let reading = app.reading.get_untracked();
+            let has_panel = app.panel.get_untracked().is_some();
+            match command {
+                ImportFiles => app.choose_import(false),
+                ImportFolder => app.choose_import(true),
+                Settings => app.toggle_panel(Panel::Settings),
+                CloseTab if !has_panel => {
+                    if let Some(id) = app.active.get_untracked() {
+                        app.close(id);
+                    }
+                }
+                Dismiss if has_panel => app.panel.set(None),
+                Dismiss => {
+                    if let Some(reader) = reading {
+                        reader.dismiss_translation();
+                    }
+                }
+                Previous | Next if !has_panel => {
+                    if let Some(reader) = reading {
+                        reader.step(matches!(command, Next));
+                    }
+                }
+                Translate if !has_panel => {
+                    if let Some(reader) = reading {
+                        reader.translate();
+                    }
+                }
+                Copy if !has_panel => {
+                    if let Some(reader) = reading {
+                        reader.copy();
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
+}
+
+fn toolbar(app: Rc<State>) -> impl IntoElement {
+    let active = app.active;
+    let busy = app.busy;
+    let preferences = app.settings;
+    ui::toolbar()
+        .child(
+            ui::tool("import-files", "导入文件…", || Icon::File, {
+                let app = app.clone();
+                move || app.choose_import(false)
+            })
+            .disabled(busy),
+        )
+        .child(
+            ui::tool("import-folder", "导入文件夹…", || Icon::Folder, {
+                let app = app.clone();
+                move || app.choose_import(true)
+            })
+            .disabled(busy),
+        )
+        .child(dynamic({
+            let app = app.clone();
+            move || match active.get() {
+                None => shelf::layout_button(app.clone()).into_element(),
+                Some(_) => view()
+                    .flex_row()
+                    .gap_1()
+                    .items_center()
+                    .child(ui::tool("toc", "书签", || Icon::Contents, {
+                        let app = app.clone();
+                        move || app.toggle_panel(Panel::Contents)
+                    }))
+                    .child(dynamic({
+                        let reading = app.reading;
+                        move || reading.get().map(|reader| reader.toolbar().into_element())
+                    }))
+                    .into_element(),
+            }
+        }))
+        .child(view().flex_1())
+        .child(ui::tool(
+            "theme",
+            "切换明暗主题",
+            move || {
+                if preferences.with(|s| s.appearance) == Appearance::Light {
+                    Icon::Moon
+                } else {
+                    Icon::Sun
+                }
+            },
+            {
+                let app = app.clone();
+                move || settings::toggle_theme(&app)
+            },
+        ))
+        .child(ui::tool(
+            "settings",
+            "设置…",
+            || Icon::Settings,
+            move || app.toggle_panel(Panel::Settings),
+        ))
+}
+
+pub(crate) fn format_of(app: &State) -> Option<Format> {
+    app.active
+        .get()
+        .and_then(|id| app.book(id))
+        .map(|book| book.format)
 }
