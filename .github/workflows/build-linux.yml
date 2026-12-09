@@ -29,24 +29,28 @@ jobs:
             libssl-dev
 
       - name: 安装 Rust
+        run: rustup toolchain install --profile minimal --no-self-update
+
+      - name: 安装 NSH
         run: |
-          rustup toolchain install stable --profile minimal
-          rustup default stable
-          rustup target add x86_64-unknown-linux-gnu
+          nsh_archive="$RUNNER_TEMP/nsh-linux-x86_64.tar.gz"
+          curl --fail --location --retry 3 --output "$nsh_archive" \
+            https://github.com/longbridge/nsh/releases/download/v0.8.1/nsh-linux-x86_64.tar.gz
+          echo "3c75ac3c33a3e1b589a920e7c13899b412e403387e4882f9ebca5d73a144b076  $nsh_archive" | sha256sum --check
+          tar -xzf "$nsh_archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/nsh/bin/nsh" --version
 
       - name: 构建
-        run: cargo build --locked --release --bin reader --target x86_64-unknown-linux-gnu
+        run: nsh build --release
 
       - name: 打包
-        shell: bash
         run: |
-          mkdir -p dist/reader-linux-amd64
-          install -m 755 target/x86_64-unknown-linux-gnu/release/reader dist/reader-linux-amd64/reader
-          strip dist/reader-linux-amd64/reader
-          install -m 644 LICENSE README.md dist/reader-linux-amd64/
-          install -m 644 src/reading/pdf/LICENSE dist/reader-linux-amd64/LICENSE-PDF
-          install -m 644 src/ui/icons/LICENSE dist/reader-linux-amd64/LICENSE-LUCIDE
-          tar -C dist -czf dist/reader-linux-amd64.tar.gz reader-linux-amd64
+          nsh package --target linux --out dist
+          install -m 644 LICENSE README.md dist/Reader/
+          install -m 644 src/reading/pdf/LICENSE dist/Reader/LICENSE-PDF
+          install -m 644 src/ui/icons/LICENSE dist/Reader/LICENSE-LUCIDE
+          tar -C dist -czf dist/reader-linux-amd64.tar.gz Reader
           tar -tzf dist/reader-linux-amd64.tar.gz
 
       - name: 发布 GitHub Release

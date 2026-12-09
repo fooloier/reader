@@ -33,7 +33,7 @@ nsh run
 
 ```sh
 tar -xzf reader-linux-amd64.tar.gz
-./reader-linux-amd64/reader
+./Reader/Reader
 ```
 
 该版本在 Ubuntu 24.04 上构建，使用系统动态库。运行环境需要兼容的 GTK 和桌面图形会话。
