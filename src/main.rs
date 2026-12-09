@@ -1,33 +1,35 @@
-use gpui_kit::*;
 use reader::app::{Boot, ReaderApp};
 use reader_runtime::{AppPaths, Library};
 
+#[cfg(target_os = "linux")]
+use nsh_platform_linux as platform;
+#[cfg(target_os = "macos")]
+use nsh_platform_macos as platform;
+#[cfg(target_os = "windows")]
+use nsh_platform_windows as platform;
+
 fn main() -> anyhow::Result<()> {
     let paths = AppPaths::native()?;
-    let boot = Boot::load(Library::open(paths)?)?;
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            reader::app::init(cx);
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                        None,
-                        size(px(1100.), px(800.)),
-                        cx,
-                    ))),
-                    window_min_size: Some(size(px(680.), px(480.))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("Reader 阅读器".into()),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-                cx,
-                move |window, cx| cx.new(|cx| ReaderApp::new(boot, window, cx)),
-            )
-            .expect("无法打开阅读器窗口");
-            cx.activate(true);
-        });
+    ReaderApp::boot(Boot::load(Library::open(paths)?)?);
+    let options = platform::AppOptions {
+        title: "Reader 阅读器".into(),
+        app_id: "dev.reader.Reader".into(),
+        size: (1100, 800),
+        ..Default::default()
+    };
+    let result = platform::run_app(
+        platform::AppSource::Rust(platform::Root::of::<ReaderApp>()),
+        options,
+    );
+    #[cfg(target_os = "linux")]
+    anyhow::ensure!(
+        result == platform::gtk4::glib::ExitCode::SUCCESS,
+        "Reader 退出：{result:?}"
+    );
+    #[cfg(not(target_os = "linux"))]
+    anyhow::ensure!(
+        result == std::process::ExitCode::SUCCESS,
+        "Reader 退出：{result:?}"
+    );
     Ok(())
 }

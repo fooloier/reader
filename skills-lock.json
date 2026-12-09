@@ -1,17 +1,19 @@
 {
-  "version": 2,
   "skills": {
-    "gpui-kit": {
-      "source": "longbridge/gpui-kit",
-      "sourceType": "github",
-      "skillPath": "skills/gpui-kit/SKILL.md",
-      "computedHash": "f7b8b0e4a1f70e649a38720c04374a5a4bd597ba9cd6e2bc7bb5c83504ed4812"
+    "nsh": {
+      "commit": "93db6ae510318ab08fdd82dadfcf1360078b8990",
+      "computedHash": "f4020fc91bf87c95ce30f768c843275806e3ed6ffe062d083e904fe24f12017d",
+      "skillPath": "skills/nsh/SKILL.md",
+      "source": "longbridge/nsh",
+      "sourceType": "github"
     },
-    "gpui-kit-design-guides": {
-      "source": "longbridge/gpui-kit",
-      "sourceType": "github",
-      "skillPath": "skills/gpui-kit-design-guides/SKILL.md",
-      "computedHash": "20d2e41da0baab7881683869cec2ddeea6fb01ce429a84eb6de968883d53e7ca"
+    "nsh-design-guides": {
+      "commit": "93db6ae510318ab08fdd82dadfcf1360078b8990",
+      "computedHash": "075290de80d91c8b085d30eef4ce71c66575aa8f96125f4f1b0e9b147dbf90f6",
+      "skillPath": "skills/nsh-design-guides/SKILL.md",
+      "source": "longbridge/nsh",
+      "sourceType": "github"
     }
-  }
+  },
+  "version": 2
 }

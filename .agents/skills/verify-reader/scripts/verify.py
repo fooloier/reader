@@ -16,19 +16,19 @@ def main():
         subprocess.run(['cargo', 'metadata', '--locked', '--offline', '--no-deps', '--format-version=1'], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
         print('源码与本地构建产物可用；构建新鲜度以本轮 Launch 成功为准。')
         return
-    if mode not in ('ui', 'native', 'integration'):
-        raise SystemExit('用法：verify.py doctor|ui|native|integration')
+    if mode not in ('ui', 'integration'):
+        raise SystemExit('用法：verify.py doctor|ui|integration')
     artifacts = ROOT / 'target/test-results'
     artifacts.mkdir(parents=True, exist_ok=True)
     with (artifacts / 'verification.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         evidence = ROOT / 'target/verification' / (datetime.datetime.now().strftime('%Y%m%d-%H%M%S-%f') + '-' + mode)
         evidence.mkdir(parents=True)
-        command = ['python3', 'tests/native_smoke.py'] if mode == 'native' else ['python3', 'tests/run.py', mode, '--skip-build']
+        command = [sys.executable, 'tests/run.py', mode, '--skip-build']
         (evidence / 'command.txt').write_text(' '.join(command) + '\n')
         (evidence / 'revision.txt').write_bytes(subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT))
-        source = 'offscreen_tests.rs' if mode == 'native' else 'ui_tests.rs'
-        (evidence / ('offscreen-source.rs' if mode == 'native' else 'ui-source.rs')).write_bytes((ROOT / 'src' / source).read_bytes())
+        if mode == 'ui':
+            (evidence / 'desktop-test.py').write_bytes((ROOT / 'tests/ui/test_production.py').read_bytes())
         started = datetime.datetime.now().timestamp()
         try:
             with (evidence / 'transcript.log').open('w') as log:

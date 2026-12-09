@@ -6,8 +6,8 @@
 
 按任务加载资料：
 
-- 修改 GPUI 代码：读 [.agents/skills/gpui-kit/SKILL.md](.agents/skills/gpui-kit/SKILL.md)。
-- 改变界面或交互设计：另读 [.agents/skills/gpui-kit-design-guides/SKILL.md](.agents/skills/gpui-kit-design-guides/SKILL.md)。
+- 修改桌面代码时读 [NSH 开发技能](.agents/skills/nsh/SKILL.md)。
+- 改变界面或交互时另读 [NSH 设计指南](.agents/skills/nsh-design-guides/SKILL.md)和 [Reader 桌面设计](DESIGN.md)。
 - 验证用户行为：用 [.agents/skills/verify-reader/SKILL.md](.agents/skills/verify-reader/SKILL.md)。
 - 需要理解范围或历史取舍：读 [决策背景](docs/decisions.md)。
 
