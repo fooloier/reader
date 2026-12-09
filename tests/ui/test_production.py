@@ -1,5 +1,6 @@
 import ctypes
 import http.server
+import itertools
 import json
 import os
 import pathlib
@@ -391,6 +392,74 @@ class Desktop(unittest.TestCase):
         self.assertEqual(books[0]["metadata"]["title"], "Reader PDF")
         self.assertTrue((self.root / "book.epub").is_file())
         self.assertTrue((self.root / "book.pdf").is_file())
+
+    def test_chinese_title_renders_all_three_strokes_at_medium_weight(self):
+        family = "Noto Sans CJK SC"
+        face = self.run_command("fc-match", "-f", "%{family[0]} %{style[0]}", f"{family}:style=Medium")
+        if face.stdout.decode() != f"{family} Medium":
+            self.skipTest(f"需要 {family} Medium 字体以比较笔画")
+        gtk = pathlib.Path(self.env["XDG_CONFIG_HOME"]) / "gtk-4.0"
+        gtk.mkdir(parents=True)
+        (gtk / "settings.ini").write_text(f"[Settings]\ngtk-font-name={family} 11\n")
+        book = self.root / "three.epub"
+        epub(book, "三")
+        _, settings = self.driver({"op": "import", "paths": [str(book)]}, {"op": "settings"})
+        settings.update(shelf="list", appearance="light")
+        self.driver({"op": "settings", "value": settings})
+        self.start("three-strokes")
+        self.wait_text("2021")
+        title = self.image("40x32+98+138")
+
+        def strokes(*args, **kwargs):
+            rows = self.run_command(
+                "convert", *args, "+repage", "-background", "white", "-gravity", "center", "-extent", "48x32",
+                "-colorspace", "gray", "-negate", "-scale", "1x32!", "-depth", "8", "gray:-", **kwargs,
+            ).stdout
+            return [sum(band) for ink, band in itertools.groupby(rows, bool) if ink]
+
+        actual = strokes("png:-", input=title)
+        regular, medium = [
+            strokes("-density", "72", "-background", "white", "-fill", "#0a0a0a",
+                    f"pango:<span font_desc='{family} {weight} 14px'>三</span>")
+            for weight in ("Regular", "Medium")
+        ]
+        self.assertEqual(len(actual), 3, actual)
+        for i, (ink, light, target) in enumerate(zip(actual, regular, medium, strict=True), 1):
+            self.assertGreater(ink, (light + target) / 2, f"第 {i} 横的墨量 {ink}，参考值 {regular} / {medium}")
+        self.quit()
+
+    def test_dark_settings_chinese_bottom_strokes_at_100_percent(self):
+        family = "Noto Sans CJK SC"
+        if self.run_command("fc-match", "-f", "%{family[0]}", family).stdout.decode() != family:
+            self.skipTest(f"需要 {family} 以比较笔画")
+        gtk = self.root / "config" / "gtk-4.0"
+        gtk.mkdir(parents=True)
+        (gtk / "settings.ini").write_text(f"[Settings]\ngtk-font-name={family} 11\ngtk-font-rendering=automatic\n")
+        self.env["GSK_RENDERER"] = "gl"
+        book = self.root / "book.pdf"
+        pdf(book)
+        _, books, settings = self.driver(
+            {"op": "import", "paths": [str(book)]}, {"op": "books"}, {"op": "settings"})
+        book_id = books[0]["id"]
+        settings.update(appearance="dark", pdf={"mode": "zoom", "value": 1.5})
+        self.driver({"op": "settings", "value": settings},
+                    {"op": "workspace", "value": {"tabs": [book_id], "active": book_id}})
+        self.start("dark")
+        self.click(1072, 63)
+        self.wait_text("PDF", crop="100x28+804+248")
+        screen = self.capture("settings")
+        for glyph, region in (("置", "48x28+801+90"), ("色", "48x28+805+214")):
+            with self.subTest(glyph=glyph):
+                bottom = self.run_command(
+                    "convert", str(screen), "-crop", region, "+repage", "-trim", "+repage",
+                    "-gravity", "east", "-crop", "50%x100%+0+0", "+repage", "-threshold", "50%",
+                    "-bordercolor", "black", "-border", "1", "-trim", "+repage",
+                    "-gravity", "south", "-crop", "x1+0+0", "-depth", "8", "gray:-").stdout
+                self.assertGreaterEqual(len(bottom), 8, f"未找到「{glyph}」")
+                longest = max((len(list(run)) for ink, run in itertools.groupby(bottom) if ink), default=0)
+                self.assertGreaterEqual(longest, len(bottom) / 2,
+                                        f"「{glyph}」底部笔画缺失 {list(bottom)}")
+        self.quit()
 
     def test_quit_save_failure_allows_retry(self):
         self.prepare_books()

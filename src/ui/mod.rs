@@ -2,7 +2,10 @@ use nsh_base::{button, theme};
 use nsh_core::{element::ImageSrc, prelude::*};
 
 pub fn label(value: impl IntoReactive<SharedString>) -> Text {
-    text(value).text_sm().text_color(|| theme().foreground)
+    text(value)
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(|| theme().foreground)
 }
 
 pub fn secondary(value: impl IntoReactive<SharedString>) -> Text {
