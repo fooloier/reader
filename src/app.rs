@@ -520,21 +520,40 @@ fn content(app: Rc<State>) -> impl IntoElement {
                                     let close_title = format!("关闭《{title}》");
                                     let app = app.clone();
                                     view()
+                                        .group()
                                         .flex_row()
                                         .items_center()
+                                        .rounded(|| theme().radius)
+                                        .bg(move || {
+                                            if active.get() == Some(id) {
+                                                theme().accent
+                                            } else {
+                                                theme().background
+                                            }
+                                        })
+                                        .hover(|s| s.bg(|| theme().muted))
                                         .child(
                                             ui::tab(&format!("tab-{}", id.0), title, {
                                                 let app = app.clone();
                                                 move || app.activate(Some(id))
                                             })
+                                            .pr_1()
                                             .selected(move || active.get() == Some(id)),
                                         )
-                                        .child(ui::tool(
-                                            &format!("close-{}", id.0),
-                                            close_title,
-                                            || Icon::Close,
-                                            move || app.close(id),
-                                        ))
+                                        .child(
+                                            ui::tool(
+                                                &format!("close-{}", id.0),
+                                                close_title,
+                                                || Icon::Close,
+                                                move || app.close(id),
+                                            )
+                                            .w_6()
+                                            .h_6()
+                                            .mr_1()
+                                            .opacity(0.)
+                                            .group_hover(|s| s.opacity(1.))
+                                            .focus_visible(|s| s.opacity(1.)),
+                                        )
                                 })
                                 .collect::<Vec<_>>()
                         }
@@ -544,6 +563,7 @@ fn content(app: Rc<State>) -> impl IntoElement {
         .child(toolbar(app.clone()))
         .child(
             view()
+                .z_index(-1)
                 .flex_row()
                 .flex_1()
                 .min_h(px(0.))

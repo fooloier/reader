@@ -234,6 +234,38 @@ class Desktop(unittest.TestCase):
         self.env["NO_PROXY"] = "127.0.0.1"
         return received
 
+    def test_book_tab_groups_its_close_button(self):
+        ids = self.prepare_books()
+        self.driver({"op": "workspace", "value": {"tabs": [ids["pdf"], ids["epub"]], "active": ids["pdf"]}})
+        self.start("tabs")
+        self.wait_text("Reader page 1 selectable text", crop="1100x220+0+90")
+        self.key("Right")
+        self.wait_text("Reader page 2 selectable text", crop="1100x220+0+90")
+        strip = self.image("420x42+0+0")
+        colors = self.run_command(
+            "convert", "png:-", "-format", "%[pixel:p{90,10}] %[pixel:p{175,10}] %[pixel:p{0,10}]", "info:",
+            input=strip,
+        ).stdout.split()
+        title, close, background = colors
+        self.assertNotEqual(title, background)
+        self.assertEqual(title, close)
+        def close_visible(x):
+            crop = self.image(f"14x14+{x - 7}+14")
+            shades = self.run_command("convert", "png:-", "-format", "%k", "info:", input=crop).stdout
+            return int(shades) > 1
+
+        for x, expected in ((400, (False, False)), (100, (True, False)),
+                            (175, (True, False)), (250, (False, True))):
+            self.x("mousemove", x, 21, "sleep", ".1")
+            with self.subTest(pointer=x):
+                self.assertEqual((close_visible(175), close_visible(312)), expected)
+        self.capture("hovered-tab")
+        self.click(312, 21)
+        self.wait_text("Reader page 2 selectable text", crop="1100x220+0+90")
+        self.quit()
+        workspace, = self.driver({"op": "workspace"})
+        self.assertEqual(workspace, {"tabs": [ids["pdf"]], "active": ids["pdf"]})
+
     def test_pdf_cross_page_copy_translate_and_resume(self):
         ids = self.prepare_books()
         received = self.translation_server()
@@ -276,6 +308,46 @@ class Desktop(unittest.TestCase):
         self.start("restored-pdf")
         self.wait_text("Reader page 3 selectable text", crop="1100x220+0+90")
         self.capture("restored-pdf")
+        self.quit()
+
+    def test_scrolled_epub_text_cursor_stays_below_toolbar(self):
+        class CursorImage(ctypes.Structure):
+            _fields_ = [
+                ("x", ctypes.c_short), ("y", ctypes.c_short),
+                ("width", ctypes.c_ushort), ("height", ctypes.c_ushort),
+                ("xhot", ctypes.c_ushort), ("yhot", ctypes.c_ushort),
+                ("serial", ctypes.c_ulong), ("pixels", ctypes.POINTER(ctypes.c_ulong)),
+                ("atom", ctypes.c_ulong), ("name", ctypes.c_char_p),
+            ]
+
+        ids = self.prepare_books()
+        self.driver({"op": "workspace", "value": {"tabs": [ids["epub"]], "active": ids["epub"]}})
+        self.start("cursor")
+        self.wait_text("Some bold and italic text.")
+        xlib = ctypes.CDLL("libX11.so.6")
+        fixes = ctypes.CDLL("libXfixes.so.3")
+        xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        xlib.XOpenDisplay.restype = ctypes.c_void_p
+        display = ctypes.c_void_p(xlib.XOpenDisplay(self.display.encode()))
+        self.assertTrue(display)
+        self.addCleanup(xlib.XCloseDisplay, display)
+        fixes.XFixesGetCursorImage.argtypes = [ctypes.c_void_p]
+        fixes.XFixesGetCursorImage.restype = ctypes.POINTER(CursorImage)
+
+        def cursor_at(y):
+            self.x("mousemove", 340, y, "sleep", ".08")
+            cursor = fixes.XFixesGetCursorImage(display)
+            self.assertTrue(cursor)
+            try:
+                return cursor.contents.name
+            finally:
+                xlib.XFree(cursor)
+
+        self.assertEqual(cursor_at(150), b"text")
+        self.x("mousemove", 340, 400, "click", "5", "sleep", ".5")
+        for area, y in (("toolbar", 60), ("tabs", 20)):
+            with self.subTest(area=area):
+                self.assertNotEqual(cursor_at(y), b"text")
         self.quit()
 
     def test_epub_anchor_reflow_and_copy(self):
