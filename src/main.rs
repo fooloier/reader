@@ -1,5 +1,4 @@
-use reader::app::{Boot, ReaderApp};
-use reader_runtime::{AppPaths, Library};
+use reader::ReaderApp;
 
 #[cfg(target_os = "linux")]
 use nsh_platform_linux as platform;
@@ -9,8 +8,6 @@ use nsh_platform_macos as platform;
 use nsh_platform_windows as platform;
 
 fn main() -> anyhow::Result<()> {
-    let paths = AppPaths::native()?;
-    ReaderApp::boot(Boot::load(Library::open(paths)?)?);
     let options = platform::AppOptions {
         title: "Reader 阅读器".into(),
         app_id: "dev.reader.Reader".into(),

@@ -17,12 +17,11 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::Duration,
 };
 
-#[derive(Clone)]
-pub struct Boot {
+struct Boot {
     books: Vec<Book>,
     settings: Settings,
     workspace: Workspace,
@@ -31,7 +30,8 @@ pub struct Boot {
     diagnostics: Vec<String>,
 }
 impl Boot {
-    pub fn load(library: Library) -> Result<Self> {
+    fn load() -> Result<Self> {
+        let library = Library::open(AppPaths::native()?)?;
         Ok(Self {
             books: library.books()?,
             settings: library.settings()?,
@@ -43,21 +43,13 @@ impl Boot {
     }
 }
 
-static BOOT: Mutex<Option<Boot>> = Mutex::new(None);
-
+/// Reader 的桌面根组件，挂载时打开本地书库并恢复工作区。
 pub struct ReaderApp;
-
-impl ReaderApp {
-    pub fn boot(boot: Boot) {
-        *BOOT.lock().unwrap() = Some(boot);
-    }
-}
 
 impl Component for ReaderApp {
     type Props = ();
     type Event = NoEvent;
     fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
-        let boot = BOOT.lock().unwrap().take().expect("Reader 启动数据缺失");
         let mut attributes = nsh_core::desktop::WindowAttributes::default();
         attributes.close_on_press = Some(false);
         attributes.min_size = Some(Some(Size::new(px(680.), px(480.))));
@@ -66,7 +58,15 @@ impl Component for ReaderApp {
             .title("Reader 阅读器")
             .default_size(Size::new(px(1100.), px(800.)))
             .attributes(attributes)
-            .content(move || content(State::new(boot.clone())))
+            .content(|| match Boot::load() {
+                Ok(boot) => content(State::new(boot)).into_element(),
+                Err(error) => {
+                    desktop::current_window().on_close_press(|_| desktop::quit());
+                    text(format!("无法打开书库：{error:#}"))
+                        .p_6()
+                        .into_element()
+                }
+            })
     }
 }
 

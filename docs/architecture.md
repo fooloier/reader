@@ -4,7 +4,7 @@
 
 | 要解决的问题 | 先读实现 | 再读验证 |
 | --- | --- | --- |
-| 启动、平台窗口、数据目录 | [桌面入口](../src/main.rs)、[应用](../src/app.rs)、[路径](../crates/runtime/src/paths.rs) | [领域与路径测试](../tests/unit/test_domain.py) |
+| 启动、平台窗口、数据目录 | [NSH 清单](../nsh.json)、[根组件注册](../src/lib.rs)、[Cargo 桌面入口](../src/main.rs)、[应用](../src/app.rs)、[路径](../crates/runtime/src/paths.rs) | [领域与路径测试](../tests/unit/test_domain.py) |
 | 书籍身份、位置、设置 | [领域类型](../crates/core/src/lib.rs) | 同文件中的 Rust 测试 |
 | 导入、改名、删除、恢复 | [书库](../crates/runtime/src/library.rs)、[格式解析](../crates/runtime/src/formats.rs)、[书架](../src/shelf.rs) | [书库集成测试](../tests/integration/test_library.py) |
 | 后台任务、标签、退出保存 | [书库服务](../crates/runtime/src/service.rs)、[应用](../src/app.rs) | [桌面验证](../tests/ui/test_production.py) |

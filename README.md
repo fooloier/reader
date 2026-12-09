@@ -15,11 +15,13 @@ Reader 是基于 Longbridge 原生外壳（Native Shell，NSH）的本地桌面�
 
 需要 Rust 工具链和桌面图形会话。Linux 需要 GTK 4.14 或更新版本与对应开发库。中文阅读建议安装 Noto CJK 等中文字体。桌面后端覆盖 Linux、macOS 和 Windows。迁移后的交互验证使用 Linux 的 X11 会话。
 
-在项目根目录运行：
+安装与项目匹配的 NSH CLI 0.8.1 后，在仓库根目录启动桌面开发窗口。修改 Rust 代码后，NSH 会重新构建并启动应用。
 
 ```sh
-cargo run --locked --bin reader
+nsh run
 ```
+
+也可使用 `cargo run --locked --bin reader` 直接启动同一个阅读器。
 
 首次启动为空书架。使用工具栏的文件图标导入 PDF 或 EPUB，或使用文件夹图标批量导入。点击书卡封面或列表书名开始阅读。新导入或最近从书架打开的书籍排在最前，卡片和列表顺序一致，重启后保留。重复导入、阅读进度保存和启动时自动恢复标签不改变顺序。
 
@@ -38,7 +40,7 @@ tar -xzf reader-linux-amd64.tar.gz
 
 ## 构建
 
-构建需要 Rust 1.100 或更新版本。
+项目通过 `rust-toolchain.toml` 选择 Rust 1.100.1。在仓库根目录执行 `nsh check` 检查 Rust 代码，执行 `nsh test` 运行项目测试，执行 `nsh build` 构建 NSH 应用。
 
 构建开发版本：
 
