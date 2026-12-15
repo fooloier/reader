@@ -8,6 +8,12 @@ rust-version = "1.100"
 members = ["crates/core", "crates/runtime"]
 resolver = "2"
 
+[workspace.dependencies]
+image = { version = "0.25", default-features = false, features = [
+    "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm",
+    "qoi", "rayon", "tga", "tiff", "webp",
+] }
+
 [features]
 test-support = ["reader-runtime/test-support"]
 
@@ -18,10 +24,10 @@ anyhow = "1"
 hayro = "0.9"
 kurbo = "0.13"
 nsh-core = { version = "=0.9.0", features = ["svg"] }
-nsh-base = "=0.9.0"
+nsh-base = { version = "=0.9.0", default-features = false, features = ["highlight"] }
 async-channel = "2"
 log = "0.4"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+image.workspace = true
 fontdb = "0.23"
 
 [target.'cfg(target_os = "linux")'.dependencies]

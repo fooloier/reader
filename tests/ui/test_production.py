@@ -61,6 +61,7 @@ class Desktop(unittest.TestCase):
         )
         ARTIFACTS.mkdir(parents=True, exist_ok=True)
         self.prefix = self._testMethodName
+        self.screenshots = os.environ.get("READER_TEST_SCREENSHOTS") != "0"
         self.process = None
 
     def run_command(self, *args, **kwargs):
@@ -103,8 +104,10 @@ class Desktop(unittest.TestCase):
         args = ["-crop", crop] if crop else []
         return self.run_command("import", "-window", self.window, *args, "png:-").stdout
 
-    def capture(self, name):
-        path = ARTIFACTS / f"{self.prefix}-{name}.png"
+    def capture(self, name, *, required=False):
+        if not self.screenshots and not required:
+            return
+        path = (ARTIFACTS if self.screenshots else self.root) / f"{self.prefix}-{name}.png"
         path.write_bytes(self.image())
         return path
 
@@ -128,7 +131,7 @@ class Desktop(unittest.TestCase):
             if crop and min(crop) < 100:
                 return
             time.sleep(.08)
-        self.capture("missing-translate-button")
+        (ARTIFACTS / f"{self.prefix}-missing-translate-button.png").write_bytes(self.image())
         self.fail("松开 EPUB 选区后未显示翻译按钮")
 
     def clipboard(self):
@@ -180,7 +183,8 @@ class Desktop(unittest.TestCase):
                        env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=2)
         self.key("ctrl+a", "ctrl+v")
         self.x("sleep", ".25")
-        (ARTIFACTS / f"{self.prefix}-typed.png").write_bytes(self.run_command("import", "-window", dialog, "png:-").stdout)
+        if self.screenshots:
+            (ARTIFACTS / f"{self.prefix}-typed.png").write_bytes(self.run_command("import", "-window", dialog, "png:-").stdout)
         self.key("Return")
         deadline = time.monotonic() + 8
         while time.monotonic() < deadline:
@@ -337,6 +341,7 @@ class Desktop(unittest.TestCase):
                     middle = body()
                 time.sleep(.3)
                 end = body()
+                self.capture(f"wheel-tab-{tab}")
                 self.assertTrue(start != end and middle not in (start, end), "滚动一格时正文未经过中间位置")
                 self.assertTrue(start[64 * 360:] == end[:-64 * 360], "滚轮一格应将正文上移 64 像素")
         self.quit()
@@ -472,10 +477,10 @@ class Desktop(unittest.TestCase):
         self.wait_text("Retitled Book")
         self.click(100, 63)
         self.wait_text("Retitled Book")
-        before = self.capture("list-before-resize")
+        before = self.capture("list-before-resize", required=True)
         self.drag(95, 104, 165, 104)
         time.sleep(.2)
-        after = self.capture("list-after-resize")
+        after = self.capture("list-after-resize", required=True)
 
         def title_left(image):
             rows = self.run_command("tesseract", str(image), "stdout", "--psm", "11", "tsv", text=True).stdout.splitlines()
@@ -485,7 +490,7 @@ class Desktop(unittest.TestCase):
         self.click(460, 205, button=3)
         time.sleep(.2)
         self.key("Down", "Return")
-        time.sleep(.2)
+        self.wait_text("Reader EPUB", crop="240x103+0+42")
         self.capture("delete")
         self.click(1053, 102)
         time.sleep(.3)
@@ -550,7 +555,7 @@ class Desktop(unittest.TestCase):
         self.start("dark")
         self.click(1072, 63)
         self.wait_text("PDF", crop="100x28+804+248")
-        screen = self.capture("settings")
+        screen = self.capture("settings", required=True)
         for glyph, region in (("置", "48x28+801+90"), ("色", "48x28+805+214")):
             with self.subTest(glyph=glyph):
                 bottom = self.run_command(

@@ -1,42 +1,73 @@
 import argparse
+import os
 import pathlib
 import subprocess
 import sys
 import unittest
+
+from support import RuntimeCase
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 LAYERS = ("unit", "integration", "ui")
 
 
+def test_cases(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from test_cases(item)
+        else:
+            yield item
+
+
 def main():
     parser = argparse.ArgumentParser(description="运行 Reader 分层测试")
     parser.add_argument("layers", nargs="*", metavar="层", help="unit、integration、ui；默认全部")
-    parser.add_argument("--skip-build", action="store_true")
+    parser.add_argument("-k", action="append", metavar="名称", help="按用例完整名称中的片段筛选，可重复指定")
+    parser.add_argument("--list", action="store_true", help="只列出匹配的用例")
+    parser.add_argument("--skip-build", action="store_true", help="复用已构建的二进制")
+    parser.add_argument("--screenshots", action=argparse.BooleanOptionalAction,
+                        help="保存额外的桌面截图，默认仅在未筛选用例时开启")
     args = parser.parse_args()
-    for layer in args.layers:
+    suite = unittest.TestSuite()
+    selected_layers = set()
+    for layer in args.layers or LAYERS:
         if layer not in LAYERS:
             parser.error(f"未知测试层：{layer}")
-    if not args.skip_build:
+        directory = ROOT / "tests" / layer
+        if not directory.is_dir():
+            parser.error(f"测试层尚未建立：{layer}")
+        loader = unittest.TestLoader()
+        cases = loader.discover(str(directory), pattern="test_*.py", top_level_dir=str(ROOT / "tests"))
+        if loader.errors:
+            parser.error("\n".join(loader.errors))
+        if not cases.countTestCases():
+            parser.error(f"测试层没有测试用例：{layer}")
+        for case in test_cases(cases):
+            if not args.k or any(name in case.id() for name in args.k):
+                suite.addTest(case)
+                selected_layers.add(layer)
+    if not selected_layers:
+        parser.error("没有匹配的测试，请用 --list 查看用例名称")
+    if args.list:
+        for case in suite:
+            print(case.id())
+        return 0
+    needs_driver = "ui" in selected_layers or any(isinstance(case, RuntimeCase) for case in suite)
+    if needs_driver and not args.skip_build:
+        targets = ["-p", "reader-runtime", "--bin", "reader-driver"]
+        if "ui" in selected_layers:
+            targets.extend(["-p", "reader", "--bin", "reader"])
         result = subprocess.run(
-            ["cargo", "build", "--locked", "--workspace", "--all-targets", "--features", "test-support"],
+            ["cargo", "build", "--locked", *targets, "--features", "test-support"],
             cwd=ROOT,
             check=False,
             timeout=1200,
         )
         if result.returncode:
             return result.returncode
-    suite = unittest.TestSuite()
-    for layer in args.layers or LAYERS:
-        directory = ROOT / "tests" / layer
-        if not directory.is_dir():
-            parser.error(f"测试层尚未建立：{layer}")
-        cases = unittest.defaultTestLoader.discover(
-            str(directory), pattern="test_*.py", top_level_dir=str(ROOT / "tests")
-        )
-        if not cases.countTestCases():
-            parser.error(f"测试层没有测试用例：{layer}")
-        suite.addTests(cases)
+    screenshots = args.screenshots if args.screenshots is not None else not args.k
+    os.environ["READER_TEST_SCREENSHOTS"] = "1" if screenshots else "0"
     artifacts = ROOT / "target/test-results"
     artifacts.mkdir(parents=True, exist_ok=True)
     with (artifacts / "layers.log").open("w") as log:
