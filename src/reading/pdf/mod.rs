@@ -438,14 +438,13 @@ pub fn pane(reader: Rc<Reading>, book: Arc<BookDocument>) -> impl IntoElement {
             let p = pane.clone();
             move |e: &ResponderEvent| p.release(e)
         });
-    let vertical = scroll()
+    let vertical = super::scroll::vertical(pane.vertical)
         .test_id("pdf-reading-viewport")
         .w({
             let p = pane.clone();
             move || px(p.width(z.get(), width.get().0))
         })
         .h_full()
-        .element_ref(&pane.vertical)
         .child(content)
         .on_scroll({
             let p = pane.clone();

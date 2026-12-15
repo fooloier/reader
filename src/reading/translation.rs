@@ -98,7 +98,7 @@ impl Translation {
     pub fn copy_source(&self) {
         let text = self.source();
         if !text.is_empty() {
-            let _answer = set_clipboard(text);
+            let _answer = set_clipboard_text(text);
         }
     }
 
@@ -212,7 +212,7 @@ impl Translation {
                             .child(ui::label(text.clone()).select_text()),
                     )
                     .child(ui::action("copy-translation", "复制译文", move || {
-                        let _answer = set_clipboard(text.clone());
+                        let _answer = set_clipboard_text(text.clone());
                     }))
                     .into_element(),
                 ResultState::Closed => unreachable!(),

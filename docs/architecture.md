@@ -9,6 +9,7 @@
 | 导入、改名、删除、恢复 | [书库](../crates/runtime/src/library.rs)、[格式解析](../crates/runtime/src/formats.rs)、[书架](../src/shelf.rs) | [书库集成测试](../tests/integration/test_library.py) |
 | 后台任务、标签、退出保存 | [书库服务](../crates/runtime/src/service.rs)、[应用](../src/app.rs) | [桌面验证](../tests/ui/test_production.py) |
 | 书架、工具栏、设置 | [书架](../src/shelf.rs)、[设置](../src/settings.rs)、[基础控件](../src/ui/mod.rs) | [桌面验证](../tests/ui/test_production.py) |
+| 正文滚轮与触摸板 | [正文滚动](../src/reading/scroll.rs) | [桌面验证](../tests/ui/test_production.py) |
 | EPUB 排版、目录、图片 | [阅读会话](../src/reading/mod.rs)、[EPUB 界面](../src/reading/epub.rs)、[EPUB 解析](../crates/runtime/src/epub.rs) | [桌面验证](../tests/ui/test_production.py)、解析器测试 |
 | PDF 页面、目录、选区 | [PDF 界面](../src/reading/pdf/mod.rs)、[光栅化](../src/reading/pdf/raster.rs)、[文字](../src/reading/pdf/text.rs) | [桌面验证](../tests/ui/test_production.py)、文字测试 |
 | 选区翻译、请求与缓存 | [翻译界面](../src/reading/translation.rs)、[翻译服务](../crates/runtime/src/translation.rs) | [桌面验证](../tests/ui/test_production.py)、翻译服务测试 |

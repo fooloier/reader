@@ -289,11 +289,13 @@ class Desktop(unittest.TestCase):
         self.assertEqual(received.get(timeout=8), source)
         self.wait_text("Translation fixture")
         self.capture("translation")
+        self.click(485, 356)
+        self.assertEqual(self.clipboard(), "Translation fixture")
         self.key("Escape", "Right")
         self.wait_text("Reader page 2 selectable text", crop="1100x220+0+90")
         self.click(100, 63)
-        self.wait_text("Section Three")
-        self.click(866, 188)
+        self.wait_text("Section Three", crop="310x140+0+90")
+        self.click(76, 188)
         self.wait_text("Reader page 3 selectable text", crop="1100x220+0+90")
         self.click(412, 63)
         self.wait_text("Reader page 3 selectable text", crop="1100x220+0+90")
@@ -308,6 +310,35 @@ class Desktop(unittest.TestCase):
         self.start("restored-pdf")
         self.wait_text("Reader page 3 selectable text", crop="1100x220+0+90")
         self.capture("restored-pdf")
+        self.quit()
+
+    def test_reading_wheel_moves_through_intermediate_positions(self):
+        ids = self.prepare_books()
+        self.driver({"op": "workspace", "value": {"tabs": [ids["pdf"], ids["epub"]], "active": ids["pdf"]}})
+        config = self.root / "config/gtk-4.0"
+        config.mkdir(parents=True, exist_ok=True)
+        (config / "settings.ini").write_text("[Settings]\ngtk-enable-animations=true\n")
+        self.start("wheel")
+
+        def body():
+            return self.run_command("import", "-window", self.window, "-crop", "360x210+250+90",
+                                    "-depth", "8", "gray:-").stdout
+
+        for tab, text in ((110, "Reader page 1 selectable text"), (240, "Some bold and italic text.")):
+            with self.subTest(book=text):
+                self.click(tab, 21)
+                self.wait_text(text)
+                self.x("mousemove", 760, 400, "sleep", ".2")
+                start = body()
+                self.x("mousedown", 5, "mouseup", 5)
+                deadline = time.monotonic() + .5
+                middle = body()
+                while middle == start and time.monotonic() < deadline:
+                    middle = body()
+                time.sleep(.3)
+                end = body()
+                self.assertTrue(start != end and middle not in (start, end), "滚动一格时正文未经过中间位置")
+                self.assertTrue(start[64 * 360:] == end[:-64 * 360], "滚轮一格应将正文上移 64 像素")
         self.quit()
 
     def test_scrolled_epub_text_cursor_stays_below_toolbar(self):
@@ -370,7 +401,7 @@ class Desktop(unittest.TestCase):
         self.key("Escape")
         self.click(100, 63)
         time.sleep(.25)
-        self.click(848, 152)
+        self.click(58, 152)
         self.wait_text("Paragraph 30.")
         self.key("ctrl+comma")
         time.sleep(.25)

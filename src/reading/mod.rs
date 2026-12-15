@@ -1,5 +1,6 @@
 mod epub;
 mod pdf;
+mod scroll;
 mod translation;
 
 use crate::{
@@ -279,6 +280,7 @@ impl Reading {
         let position = self.position;
         let current = computed(move || active_bookmark(positions.iter().copied(), position.get()));
         ui::panel()
+            .border_r_1()
             .test_id("bookmark-panel")
             .child(
                 ui::toolbar()

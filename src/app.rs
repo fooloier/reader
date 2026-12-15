@@ -567,6 +567,15 @@ fn content(app: Rc<State>) -> impl IntoElement {
                 .flex_row()
                 .flex_1()
                 .min_h(px(0.))
+                .child(dynamic({
+                    let app = app.clone();
+                    move || match panel.get() {
+                        Some(Panel::Contents) => reading
+                            .get()
+                            .map(|session| session.contents(app.clone()).into_element()),
+                        _ => None,
+                    }
+                }))
                 .child(view().flex_1().min_w(px(0.)).child(dynamic({
                     let app = app.clone();
                     move || match active.get() {
@@ -581,16 +590,13 @@ fn content(app: Rc<State>) -> impl IntoElement {
                     let app = app.clone();
                     move || match panel.get() {
                         Some(Panel::Settings) => Some(settings::view(app.clone()).into_element()),
-                        Some(Panel::Contents) => reading
-                            .get()
-                            .map(|session| session.contents(app.clone()).into_element()),
                         Some(Panel::Rename(id)) => {
                             shelf::rename_dialog(app.clone(), id).map(|value| value.into_element())
                         }
                         Some(Panel::Delete(id)) => {
                             shelf::delete_dialog(app.clone(), id).map(|value| value.into_element())
                         }
-                        None => None,
+                        Some(Panel::Contents) | None => None,
                     }
                 })),
         )

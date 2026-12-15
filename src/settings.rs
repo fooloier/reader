@@ -23,6 +23,7 @@ pub fn view(app: Rc<State>) -> impl IntoElement {
     let clearing = signal(false);
     let fonts = (format == Some(Format::Epub)).then(|| font_select(app.clone()));
     ui::panel()
+        .border_l_1()
         .test_id("settings-panel")
         .child(
             ui::toolbar()

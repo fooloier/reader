@@ -291,11 +291,10 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
             .when(epub.chapters[index].blocks.is_empty(), |view| {
                 view.child(ui::secondary("本章没有正文，可前往下一章"))
             });
-        scroll()
+        super::scroll::vertical(pane.scroll)
             .test_id("epub-scroll")
             .flex_1()
             .min_h(px(0.))
-            .element_ref(&pane.scroll)
             .on_scroll({
                 let p = pane.clone();
                 move |e: &ScrollEvent| p.scrolled(e)

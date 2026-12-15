@@ -156,7 +156,6 @@ pub fn panel() -> View {
         .w(px(310.))
         .flex_shrink_0()
         .h_full()
-        .border_l_1()
         .border_color(|| theme().border)
         .bg(|| theme().card)
 }
