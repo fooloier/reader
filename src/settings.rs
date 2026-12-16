@@ -1,5 +1,5 @@
 use crate::{
-    app::{self, State},
+    app::{self, Panel, State},
     ui,
 };
 use nsh_base::{SelectEntry, SelectItem, select, theme};
@@ -14,6 +14,21 @@ pub fn toggle_theme(app: &Rc<State>) {
             Appearance::Dark => Appearance::Light,
         };
     });
+}
+
+pub fn shelf_sheet(app: Rc<State>) -> impl IntoElement {
+    let panel = app.panel;
+    nsh_base::sheet()
+        .side(Placement::Right)
+        .accessibility_label("设置")
+        .open(move || Some(panel.get() == Some(Panel::Settings)))
+        .on_open_change(move |event: &nsh_base::SheetEvent| {
+            if let nsh_base::SheetEvent::OpenChange(false, _) = event {
+                panel.set(None);
+            }
+        })
+        .backdrop_style(|s| s.bg(|| ely_nsh_base::tokens::color::inverse().opacity(0.16)))
+        .child(dynamic(move || view(app.clone()).into_element()))
 }
 
 pub fn view(app: Rc<State>) -> impl IntoElement {
@@ -38,18 +53,29 @@ pub fn view(app: Rc<State>) -> impl IntoElement {
                 nsh_core::prelude::view()
                     .p_4()
                     .gap_3()
-                    .child(ui::secondary("外观"))
-                    .child(ui::action("settings-theme", "切换明暗主题", {
-                        let app = app.clone();
-                        move || toggle_theme(&app)
-                    }))
-                    .child(ui::label(move || {
-                        if settings.with(|s| s.appearance) == Appearance::Light {
-                            "浅色"
-                        } else {
-                            "深色"
-                        }
-                    }))
+                    .child(
+                        nsh_core::prelude::view()
+                            .gap_2()
+                            .pb_4()
+                            .border_b_1()
+                            .border_color(ui::rule)
+                            .child(ui::secondary("外观"))
+                            .child(ui::appearance_switch(
+                                move || settings.with(|s| s.appearance == Appearance::Dark),
+                                {
+                                    let app = app.clone();
+                                    move |dark| {
+                                        app.configure(|s| {
+                                            s.appearance = if *dark {
+                                                Appearance::Dark
+                                            } else {
+                                                Appearance::Light
+                                            };
+                                        });
+                                    }
+                                },
+                            )),
+                    )
                     .when(format == Some(Format::Epub), |panel| {
                         panel
                             .child(ui::secondary("字体"))
@@ -172,22 +198,32 @@ fn number(
     let change = move |app: &Rc<State>, delta: f32| {
         app.configure(|s| set(s, (value(s) + delta).clamp(min, max)));
     };
-    ui::toolbar()
-        .px_0()
+    ui::toolbar_group()
+        .py_1()
+        .border_b_1()
+        .border_color(ui::rule)
         .child(ui::label(title.to_owned()).flex_1())
         .child(
-            ui::action(&format!("{id}-minus"), "−", {
-                let app = app.clone();
-                move || change(&app, -step)
-            })
-            .accessibility_label(Some(SharedString::from(format!("减小{title}"))))
+            ui::tool(
+                &format!("{id}-minus"),
+                format!("减小{title}"),
+                || ui::Icon::Minus,
+                {
+                    let app = app.clone();
+                    move || change(&app, -step)
+                },
+            )
             .disabled(move || settings.with(value) <= min),
         )
         .child(ui::label(move || format!("{:.2}", settings.with(value))).w(px(50.)))
         .child(
-            ui::action(&format!("{id}-plus"), "+", move || change(&app, step))
-                .accessibility_label(Some(SharedString::from(format!("增大{title}"))))
-                .disabled(move || settings.with(value) >= max),
+            ui::tool(
+                &format!("{id}-plus"),
+                format!("增大{title}"),
+                || ui::Icon::Plus,
+                move || change(&app, step),
+            )
+            .disabled(move || settings.with(value) >= max),
         )
 }
 

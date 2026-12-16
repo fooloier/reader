@@ -8,7 +8,6 @@ use crate::{
     ui::{self, Icon},
 };
 use anyhow::Result;
-use nsh_base::theme;
 use nsh_core::prelude::*;
 use reader_core::{Book, BookId, Format, Location, PdfSettings};
 use reader_runtime::epub::{EpubBook, encode_component};
@@ -200,12 +199,10 @@ impl Reading {
         let count = self.document.as_ref().map_or(0, |doc| doc.count());
         let position = self.position;
         let app = self.app.upgrade().unwrap();
+        let settings = app.settings;
         let zoom = self.zoom;
         let pdf = matches!(self.document.as_deref(), Ok(Document::Pdf(_)));
-        view()
-            .flex_row()
-            .items_center()
-            .gap_1()
+        ui::toolbar_group()
             .child(
                 ui::tool("previous", "上一页或上一章", || Icon::Previous, {
                     let reader = self.clone();
@@ -253,21 +250,22 @@ impl Reading {
                     })
                     .disabled(move || zoom.get() >= 4.),
                 )
-                .child(ui::tool(
-                    "toolbar-fit-width",
-                    "适合宽度",
-                    || Icon::FitWidth,
-                    {
+                .child(
+                    ui::tool("toolbar-fit-width", "适合宽度", || Icon::FitWidth, {
                         let app = app.clone();
                         move || app.configure(|s| s.pdf = PdfSettings::FitWidth)
-                    },
-                ))
-                .child(ui::tool(
-                    "toolbar-fit-page",
-                    "适合整页",
-                    || Icon::FitPage,
-                    move || app.configure(|s| s.pdf = PdfSettings::FitPage),
-                ))
+                    })
+                    .selected(move || settings.with(|s| s.pdf == PdfSettings::FitWidth)),
+                )
+                .child(
+                    ui::tool(
+                        "toolbar-fit-page",
+                        "适合整页",
+                        || Icon::FitPage,
+                        move || app.configure(|s| s.pdf = PdfSettings::FitPage),
+                    )
+                    .selected(move || settings.with(|s| s.pdf == PdfSettings::FitPage)),
+                )
             })
     }
 
@@ -308,8 +306,7 @@ impl Reading {
                                 })
                                 .selected(move || current.get() == Some(i))
                                 .items_start()
-                                .w_full()
-                                .border_color(|| theme().border),
+                                .w_full(),
                             )
                         })),
                 ),

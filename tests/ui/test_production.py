@@ -111,17 +111,20 @@ class Desktop(unittest.TestCase):
         path.write_bytes(self.image())
         return path
 
-    def wait_text(self, expected, crop=None):
+    def wait_text(self, expected, crop=None, *, psm=6):
         deadline = time.monotonic() + 8
         while True:
             screen = self.image(crop)
-            text = self.run_command("tesseract", "stdin", "stdout", "--psm", "6", input=screen).stdout.decode()
+            text = self.run_command("tesseract", "stdin", "stdout", "--psm", str(psm), input=screen).stdout.decode()
             if expected in text:
                 return
             if self.process.poll() is not None or time.monotonic() >= deadline:
                 (ARTIFACTS / f"{self.prefix}-unexpected.png").write_bytes(screen)
                 self.fail(f"窗口未出现 {expected!r}，识别结果 {text!r}")
             time.sleep(.08)
+
+    def wait_pdf_page(self, page):
+        self.wait_text(f"Reader page {page} selectable text", crop="1100x220+0+90", psm=11)
 
     def wait_translate_button(self):
         deadline = time.monotonic() + 4
@@ -242,9 +245,9 @@ class Desktop(unittest.TestCase):
         ids = self.prepare_books()
         self.driver({"op": "workspace", "value": {"tabs": [ids["pdf"], ids["epub"]], "active": ids["pdf"]}})
         self.start("tabs")
-        self.wait_text("Reader page 1 selectable text", crop="1100x220+0+90")
+        self.wait_pdf_page(1)
         self.key("Right")
-        self.wait_text("Reader page 2 selectable text", crop="1100x220+0+90")
+        self.wait_pdf_page(2)
         strip = self.image("420x42+0+0")
         colors = self.run_command(
             "convert", "png:-", "-format", "%[pixel:p{90,10}] %[pixel:p{175,10}] %[pixel:p{0,10}]", "info:",
@@ -265,7 +268,7 @@ class Desktop(unittest.TestCase):
                 self.assertEqual((close_visible(175), close_visible(312)), expected)
         self.capture("hovered-tab")
         self.click(312, 21)
-        self.wait_text("Reader page 2 selectable text", crop="1100x220+0+90")
+        self.wait_pdf_page(2)
         self.quit()
         workspace, = self.driver({"op": "workspace"})
         self.assertEqual(workspace, {"tabs": [ids["pdf"]], "active": ids["pdf"]})
@@ -279,7 +282,7 @@ class Desktop(unittest.TestCase):
             {"op": "position", "id": ids["epub"], "location": background},
         )
         self.start("initial")
-        self.wait_text("Reader page 1 selectable text", crop="1100x220+0+90")
+        self.wait_pdf_page(1)
         self.capture("pdf")
         self.drag(288, 156, 625, 495)
         self.key("ctrl+c")
@@ -296,13 +299,13 @@ class Desktop(unittest.TestCase):
         self.click(485, 356)
         self.assertEqual(self.clipboard(), "Translation fixture")
         self.key("Escape", "Right")
-        self.wait_text("Reader page 2 selectable text", crop="1100x220+0+90")
+        self.wait_pdf_page(2)
         self.click(100, 63)
         self.wait_text("Section Three", crop="310x140+0+90")
         self.click(76, 188)
-        self.wait_text("Reader page 3 selectable text", crop="1100x220+0+90")
+        self.wait_pdf_page(3)
         self.click(412, 63)
-        self.wait_text("Reader page 3 selectable text", crop="1100x220+0+90")
+        self.wait_pdf_page(3)
         self.capture("fit-page")
         self.quit(window_close=True)
         books, workspace, settings = self.driver({"op": "books"}, {"op": "workspace"}, {"op": "settings"})
@@ -312,7 +315,7 @@ class Desktop(unittest.TestCase):
         self.assertEqual(locations[ids["epub"]], background)
         self.assertEqual(workspace, {"tabs": [ids["pdf"], ids["epub"]], "active": ids["pdf"]})
         self.start("restored-pdf")
-        self.wait_text("Reader page 3 selectable text", crop="1100x220+0+90")
+        self.wait_pdf_page(3)
         self.capture("restored-pdf")
         self.quit()
 
@@ -457,11 +460,66 @@ class Desktop(unittest.TestCase):
         self.assertEqual(settings["appearance"], "dark")
         self.assertEqual({path: path.read_bytes() for path in originals}, originals)
 
+    def test_empty_shelf_import_and_keyboard_theme(self):
+        book = self.root / "first.epub"
+        epub(book, "Opening test")
+        self.start("empty")
+        self.capture("empty-shelf")
+        self.click(550, 522)
+        self.select_path("导入 PDF 或 EPUB", book)
+        self.wait_text("Opening test")
+        self.key("ctrl+comma")
+        time.sleep(.4)
+        self.key("Tab", "space")
+        time.sleep(.3)
+        self.capture("dark-settings")
+        self.key("Escape")
+        self.quit()
+        settings, = self.driver({"op": "settings"})
+        self.assertEqual(settings["appearance"], "dark")
+        self.start("restored")
+        self.wait_text("Opening test")
+        self.capture("restored-dark")
+        self.quit()
+
+    def test_shelf_settings_dismiss_before_opening_book(self):
+        ids = self.prepare_books()
+        shelf = {"tabs": [ids["epub"]], "active": None}
+        self.driver({"op": "workspace", "value": shelf})
+        self.start("shelf")
+        self.x("windowsize", self.window, 680, 800)
+        self.x("mousemove", 610, 440, "sleep", ".25")
+
+        def epub_cover():
+            return self.run_command("import", "-window", self.window, "-crop", "190x180+250+120",
+                                    "-depth", "8", "rgb:-").stdout
+
+        before = epub_cover()
+        for dismiss, point in (("cover", (120, 195)), ("tab", (110, 21)), ("escape", None)):
+            self.key("ctrl+comma")
+            time.sleep(.4)
+            self.capture(dismiss)
+            self.assertTrue(epub_cover() != before, "设置应覆盖部分书架")
+            if point:
+                self.click(*point)
+                self.x("mousemove", 610, 440)
+            else:
+                self.key("Escape")
+            time.sleep(.4)
+            self.assertTrue(epub_cover() == before, f"{dismiss} 收起设置后应回到原书架")
+        self.quit()
+        saved, = self.driver({"op": "workspace"})
+        self.assertEqual(saved, shelf)
+        self.start("restored-shelf")
+        self.click(120, 195)
+        self.wait_text("Reader page 1 selectable text", psm=11)
+        self.quit()
+
     def test_shelf_menu_rename_resize_and_delete(self):
         ids = self.prepare_books()
         self.start("initial")
         self.wait_text("Reader PDF")
-        self.click(188, 430)
+        self.click(188, 392)
         time.sleep(.2)
         self.key("Return")
         time.sleep(.3)
@@ -472,11 +530,11 @@ class Desktop(unittest.TestCase):
         self.key("Return")
         self.wait_text("Retitled Book")
         self.click(115, 325)
-        self.wait_text("Reader page 1 selectable text", crop="1100x220+0+90")
+        self.wait_pdf_page(1)
         self.key("ctrl+w")
         self.wait_text("Retitled Book")
         self.click(100, 63)
-        self.wait_text("Retitled Book")
+        self.wait_text("Retitled Book", crop="340x52+96+128")
         before = self.capture("list-before-resize", required=True)
         self.drag(95, 104, 165, 104)
         time.sleep(.2)
@@ -525,7 +583,10 @@ class Desktop(unittest.TestCase):
             ).stdout
             return [sum(band) for ink, band in itertools.groupby(rows, bool) if ink]
 
-        actual = strokes("png:-", input=title)
+        paper = self.run_command(
+            "convert", "png:-", "-colorspace", "gray", "-format", "%[fx:100*p{0,0}.r]", "info:", input=title,
+        ).stdout.decode()
+        actual = strokes("png:-", "-colorspace", "gray", "-level", f"0%,{paper}%", input=title)
         regular, medium = [
             strokes("-density", "72", "-background", "white", "-fill", "#0a0a0a",
                     f"pango:<span font_desc='{family} {weight} 14px'>三</span>")
@@ -554,9 +615,9 @@ class Desktop(unittest.TestCase):
                     {"op": "workspace", "value": {"tabs": [book_id], "active": book_id}})
         self.start("dark")
         self.click(1072, 63)
-        self.wait_text("PDF", crop="100x28+804+248")
+        self.wait_text("PDF", crop="100x30+804+231")
         screen = self.capture("settings", required=True)
-        for glyph, region in (("置", "48x28+801+90"), ("色", "48x28+805+214")):
+        for glyph, region in (("置", "48x28+801+90"), ("色", "40x26+852+185")):
             with self.subTest(glyph=glyph):
                 bottom = self.run_command(
                     "convert", str(screen), "-crop", region, "+repage", "-trim", "+repage",

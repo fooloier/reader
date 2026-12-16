@@ -25,6 +25,7 @@ hayro = "0.9"
 kurbo = "0.13"
 nsh-core = { version = "=0.9.0", features = ["svg"] }
 nsh-base = { version = "=0.9.0", default-features = false, features = ["highlight"] }
+ely-nsh-base = { version = "=0.2.2", default-features = false }
 async-channel = "2"
 log = "0.4"
 image.workspace = true

@@ -1,5 +1,18 @@
 use nsh_base::{button, theme};
 use nsh_core::{element::ImageSrc, prelude::*};
+use reader_core::Format;
+
+pub fn rule() -> AdaptiveColor {
+    theme().foreground.opacity(0.16)
+}
+
+fn hover_fill() -> AdaptiveColor {
+    theme().foreground.opacity(0.07)
+}
+
+fn selected_fill() -> AdaptiveColor {
+    theme().accent.opacity(0.14)
+}
 
 pub fn label(value: impl IntoReactive<SharedString>) -> Text {
     text(value)
@@ -10,6 +23,10 @@ pub fn label(value: impl IntoReactive<SharedString>) -> Text {
 
 pub fn secondary(value: impl IntoReactive<SharedString>) -> Text {
     label(value).text_color(|| theme().muted_foreground)
+}
+
+pub fn heading(value: impl IntoReactive<SharedString>) -> Text {
+    label(value).text_base().font_weight(FontWeight::SEMIBOLD)
 }
 
 fn button_style(
@@ -23,12 +40,20 @@ fn button_style(
         .h_8()
         .items_center()
         .justify_center()
-        .rounded(|| theme().radius)
-        .selected_style(|s| s.bg(|| theme().accent))
-        .hover(|s| s.bg(|| theme().muted))
-        .active(|s| s.bg(|| theme().accent))
+        .rounded_md()
+        .selected_style(|s| {
+            s.bg(selected_fill)
+                .border_b_1()
+                .border_color(|| theme().accent)
+        })
+        .hover(|s| s.bg(hover_fill))
+        .active(|s| s.bg(selected_fill))
         .focus_visible(|s| s.outline(px(2.)).outline_color(|| theme().ring))
         .disabled_style(|s| s.opacity(0.45))
+        .transition_colors()
+        .duration(ely_nsh_base::motion::duration(
+            ely_nsh_base::tokens::motion::FAST,
+        ))
         .on_press(on_press)
 }
 
@@ -41,6 +66,64 @@ pub fn action(
     button_style(id, title.clone(), on_press)
         .px_3()
         .child(label(title).truncate())
+}
+
+pub fn book_title(
+    id: &str,
+    title: SharedString,
+    prominent: bool,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    button_style(id, title.clone(), on_press)
+        .items_start()
+        .child(
+            if prominent {
+                heading(title)
+            } else {
+                label(title)
+            }
+            .truncate(),
+        )
+}
+
+pub fn primary_button(
+    id: &str,
+    title: &'static str,
+    on_press: impl Fn() + 'static,
+) -> ely_nsh_base::ButtonElement {
+    outline_button(id, title, on_press).variant(ely_nsh_base::ButtonVariant::Accent)
+}
+
+pub fn outline_button(
+    id: &str,
+    title: &'static str,
+    on_press: impl Fn() + 'static,
+) -> ely_nsh_base::ButtonElement {
+    ely_nsh_base::button()
+        .test_id(id)
+        .label(title)
+        .size(ely_nsh_base::Size::Small)
+        .on_press(on_press)
+}
+
+pub fn appearance_switch(
+    dark: impl Fn() -> bool + 'static,
+    on_change: impl Fn(&bool) + 'static,
+) -> impl IntoElement {
+    ely_nsh_base::switch()
+        .test_id("settings-theme")
+        .label("深色模式")
+        .on("深色")
+        .off("浅色")
+        .checked(dark)
+        .on_change(on_change)
+}
+
+pub fn format_badge(format: Format) -> impl IntoElement {
+    ely_nsh_base::badge()
+        .label(format.extension().to_uppercase())
+        .variant(ely_nsh_base::BadgeVariant::Outline)
+        .size(ely_nsh_base::Size::Large)
 }
 
 pub fn tab(
@@ -58,12 +141,34 @@ pub fn tab(
         .px_3()
         .items_center()
         .justify_center()
-        .rounded(|| theme().radius)
-        .selected_style(|s| s.bg(|| theme().accent))
-        .hover(|s| s.bg(|| theme().muted))
-        .active(|s| s.bg(|| theme().accent))
+        .rounded_md()
+        .active(|s| s.bg(selected_fill))
         .focus_visible(|s| s.outline(px(2.)).outline_color(|| theme().ring))
         .child(label(title).truncate())
+}
+
+pub fn tab_group(selected: impl Fn() -> bool + Copy + 'static) -> View {
+    view()
+        .group()
+        .flex_row()
+        .items_center()
+        .rounded_md()
+        .border_1()
+        .border_color(move || {
+            if selected() {
+                theme().accent
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        })
+        .bg(move || {
+            if selected() {
+                selected_fill()
+            } else {
+                AdaptiveColor::TRANSPARENT
+            }
+        })
+        .hover(|s| s.bg(hover_fill))
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -118,6 +223,28 @@ pub fn icon(glyph: impl Fn() -> Icon + 'static, size: f32) -> nsh_core::element:
         .text_color(|| theme().foreground)
 }
 
+pub fn cover_placeholder(width: f32, height: f32, glyph_size: f32) -> View {
+    view()
+        .w(px(width))
+        .h(px(height))
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .border_1()
+        .border_color(rule)
+        .bg(|| theme().card)
+        .child(
+            view()
+                .absolute()
+                .left(px(width / 7.))
+                .top_0()
+                .bottom_0()
+                .w(px(1.))
+                .bg(rule),
+        )
+        .child(icon(|| Icon::Book, glyph_size).text_color(|| theme().muted_foreground))
+}
+
 pub fn tool(
     id: &str,
     title: impl Into<SharedString>,
@@ -132,9 +259,9 @@ pub fn tool(
             nsh_base::tooltip()
                 .p_2()
                 .bg(|| theme().popover)
-                .rounded(|| theme().radius)
+                .rounded_md()
                 .border_1()
-                .border_color(|| theme().border)
+                .border_color(rule)
                 .child(label(title)),
         )
 }
@@ -148,7 +275,22 @@ pub fn toolbar() -> View {
         .px_3()
         .py_1()
         .border_b_1()
-        .border_color(|| theme().border)
+        .border_color(rule)
+        .bg(|| theme().card)
+}
+
+pub fn toolbar_group() -> View {
+    view().flex_row().items_center().gap_1()
+}
+
+pub fn toolbar_divider() -> View {
+    view()
+        .absolute()
+        .left(px(-2.))
+        .top(px(7.))
+        .h(px(18.))
+        .w(px(1.))
+        .bg(rule)
 }
 
 pub fn panel() -> View {
@@ -156,7 +298,7 @@ pub fn panel() -> View {
         .w(px(310.))
         .flex_shrink_0()
         .h_full()
-        .border_color(|| theme().border)
+        .border_color(rule)
         .bg(|| theme().card)
 }
 

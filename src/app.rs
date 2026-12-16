@@ -6,7 +6,7 @@ use crate::{
 use anyhow::Result;
 use nsh_base::theme;
 use nsh_core::{
-    element::{desktop, pick_paths, set_color_scheme},
+    element::{desktop, pick_paths, set_color_scheme, set_tokens},
     file_dialog::{FileFilter, OpenDialog},
     prelude::*,
 };
@@ -50,6 +50,7 @@ impl Component for ReaderApp {
     type Props = ();
     type Event = NoEvent;
     fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
+        set_tokens(ely_nsh_base::theme::tokens("orthographic").expect("ELY Orthographic theme"));
         let mut attributes = nsh_core::desktop::WindowAttributes::default();
         attributes.close_on_press = Some(false);
         attributes.min_size = Some(Some(Size::new(px(680.), px(480.))));
@@ -487,13 +488,11 @@ fn content(app: Rc<State>) -> impl IntoElement {
     let panel = app.panel;
     let status = app.status;
     let saving = app.saving;
-    let width = signal(1100.);
     view()
         .flex_1()
         .min_w(px(680.))
         .min_h(px(480.))
         .bg(|| theme().background)
-        .on_layout(move |b: &Bounds<Points>| width.set(b.size.width.0))
         .child(
             scroll().horizontal().flex_shrink_0().h(px(42.)).child(
                 nsh_base::tabs()
@@ -505,11 +504,13 @@ fn content(app: Rc<State>) -> impl IntoElement {
                     .py_1()
                     .test_id("book-tabs")
                     .child(
-                        ui::tab("shelf-tab", "书架", {
-                            let app = app.clone();
-                            move || app.activate(None)
-                        })
-                        .selected(move || active.get().is_none()),
+                        ui::tab_group(move || active.get().is_none()).child(
+                            ui::tab("shelf-tab", "书架", {
+                                let app = app.clone();
+                                move || app.activate(None)
+                            })
+                            .selected(move || active.get().is_none()),
+                        ),
                     )
                     .child(dynamic({
                         let app = app.clone();
@@ -519,19 +520,7 @@ fn content(app: Rc<State>) -> impl IntoElement {
                                 .map(|(id, title)| {
                                     let close_title = format!("关闭《{title}》");
                                     let app = app.clone();
-                                    view()
-                                        .group()
-                                        .flex_row()
-                                        .items_center()
-                                        .rounded(|| theme().radius)
-                                        .bg(move || {
-                                            if active.get() == Some(id) {
-                                                theme().accent
-                                            } else {
-                                                theme().background
-                                            }
-                                        })
-                                        .hover(|s| s.bg(|| theme().muted))
+                                    ui::tab_group(move || active.get() == Some(id))
                                         .child(
                                             ui::tab(&format!("tab-{}", id.0), title, {
                                                 let app = app.clone();
@@ -579,7 +568,7 @@ fn content(app: Rc<State>) -> impl IntoElement {
                 .child(view().flex_1().min_w(px(0.)).child(dynamic({
                     let app = app.clone();
                     move || match active.get() {
-                        None => shelf::view(app.clone(), width).into_element(),
+                        None => shelf::view(app.clone()).into_element(),
                         Some(_) => match reading.get() {
                             Some(reader) => reader.view().into_element(),
                             None => ui::secondary("正在打开书籍…").p_6().into_element(),
@@ -589,7 +578,9 @@ fn content(app: Rc<State>) -> impl IntoElement {
                 .child(dynamic({
                     let app = app.clone();
                     move || match panel.get() {
-                        Some(Panel::Settings) => Some(settings::view(app.clone()).into_element()),
+                        Some(Panel::Settings) => active
+                            .get()
+                            .map(|_| settings::view(app.clone()).into_element()),
                         Some(Panel::Rename(id)) => {
                             shelf::rename_dialog(app.clone(), id).map(|value| value.into_element())
                         }
@@ -770,63 +761,78 @@ fn shortcuts(app: Rc<State>) {
 fn toolbar(app: Rc<State>) -> impl IntoElement {
     let active = app.active;
     let busy = app.busy;
+    let panel = app.panel;
     let preferences = app.settings;
     ui::toolbar()
         .child(
-            ui::tool("import-files", "导入文件…", || Icon::File, {
-                let app = app.clone();
-                move || app.choose_import(false)
-            })
-            .disabled(busy),
+            ui::toolbar_group()
+                .child(
+                    ui::tool("import-files", "导入文件…", || Icon::File, {
+                        let app = app.clone();
+                        move || app.choose_import(false)
+                    })
+                    .disabled(busy),
+                )
+                .child(
+                    ui::tool("import-folder", "导入文件夹…", || Icon::Folder, {
+                        let app = app.clone();
+                        move || app.choose_import(true)
+                    })
+                    .disabled(busy),
+                ),
         )
         .child(
-            ui::tool("import-folder", "导入文件夹…", || Icon::Folder, {
-                let app = app.clone();
-                move || app.choose_import(true)
-            })
-            .disabled(busy),
+            ui::toolbar_group()
+                .child(ui::toolbar_divider())
+                .child(dynamic({
+                    let app = app.clone();
+                    move || match active.get() {
+                        None => shelf::layout_button(app.clone()).into_element(),
+                        Some(_) => ui::toolbar_group()
+                            .child(
+                                ui::tool("toc", "书签", || Icon::Contents, {
+                                    let app = app.clone();
+                                    move || app.toggle_panel(Panel::Contents)
+                                })
+                                .selected(move || panel.get() == Some(Panel::Contents)),
+                            )
+                            .child(dynamic({
+                                let reading = app.reading;
+                                move || reading.get().map(|reader| reader.toolbar().into_element())
+                            }))
+                            .into_element(),
+                    }
+                })),
         )
-        .child(dynamic({
-            let app = app.clone();
-            move || match active.get() {
-                None => shelf::layout_button(app.clone()).into_element(),
-                Some(_) => view()
-                    .flex_row()
-                    .gap_1()
-                    .items_center()
-                    .child(ui::tool("toc", "书签", || Icon::Contents, {
-                        let app = app.clone();
-                        move || app.toggle_panel(Panel::Contents)
-                    }))
-                    .child(dynamic({
-                        let reading = app.reading;
-                        move || reading.get().map(|reader| reader.toolbar().into_element())
-                    }))
-                    .into_element(),
-            }
-        }))
         .child(view().flex_1())
-        .child(ui::tool(
-            "theme",
-            "切换明暗主题",
-            move || {
-                if preferences.with(|s| s.appearance) == Appearance::Light {
-                    Icon::Moon
-                } else {
-                    Icon::Sun
-                }
-            },
-            {
-                let app = app.clone();
-                move || settings::toggle_theme(&app)
-            },
-        ))
-        .child(ui::tool(
-            "settings",
-            "设置…",
-            || Icon::Settings,
-            move || app.toggle_panel(Panel::Settings),
-        ))
+        .child(
+            ui::toolbar_group()
+                .child(ui::toolbar_divider())
+                .child(ui::tool(
+                    "theme",
+                    "切换明暗主题",
+                    move || {
+                        if preferences.with(|s| s.appearance) == Appearance::Light {
+                            Icon::Moon
+                        } else {
+                            Icon::Sun
+                        }
+                    },
+                    {
+                        let app = app.clone();
+                        move || settings::toggle_theme(&app)
+                    },
+                ))
+                .child(
+                    ui::tool(
+                        "settings",
+                        "设置…",
+                        || Icon::Settings,
+                        move || app.toggle_panel(Panel::Settings),
+                    )
+                    .selected(move || panel.get() == Some(Panel::Settings)),
+                ),
+        )
 }
 
 pub(crate) fn format_of(app: &State) -> Option<Format> {
