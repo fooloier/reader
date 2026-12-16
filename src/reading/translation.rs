@@ -1,5 +1,8 @@
 use crate::ui;
-use nsh_base::theme;
+use ely_nsh_base::{
+    BadgeVariant, CalloutVariant, IconButtonVariant, IconGlyph, Size as ElySize, SpinnerVariant,
+    tokens::{color, radius, size, space, stroke},
+};
 use nsh_core::prelude::*;
 use reader_runtime::translation::TranslationService;
 use std::{cell::Cell, rc::Rc};
@@ -139,26 +142,26 @@ impl Translation {
 
     pub fn view(&self) -> impl IntoElement + use<> {
         let snapshot = self.snapshot;
-        let size = self.size;
+        let size_sig = self.size;
         let result = self.result;
         let translator = self.clone();
         dynamic(move || {
             translator.overlay.set(None);
             let snapshot = snapshot.get()?;
-            let size = size.get();
+            let area_size = size_sig.get();
             let point = snapshot.release;
             let position = |width: f32, height: f32| {
-                let x = point.map_or(size.width.0 - width - 12., |p| p.x.0 + 8.);
+                let x = point.map_or(area_size.width.0 - width - 12., |p| p.x.0 + 8.);
                 let y = point.map_or(12., |p| p.y.0 + 8.);
                 (
-                    x.clamp(0., (size.width.0 - width).max(0.)),
-                    y.clamp(0., (size.height.0 - height).max(0.)),
+                    x.clamp(0., (area_size.width.0 - width).max(0.)),
+                    y.clamp(0., (area_size.height.0 - height).max(0.)),
                 )
             };
             let state = result.get();
             if state == ResultState::Closed {
-                let width = 56.;
-                let height = 34.;
+                let width = 64.;
+                let height = 32.;
                 let (x, y) = position(width, height);
                 translator.overlay.set(Some(Bounds::new(
                     Point::new(px(x), px(y)),
@@ -170,51 +173,113 @@ impl Translation {
                         .absolute()
                         .left(px(x))
                         .top(px(y))
-                        .w(px(width))
-                        .h(px(height))
-                        .bg(|| theme().popover)
-                        .rounded(|| theme().radius)
-                        .border_1()
-                        .border_color(|| theme().border)
-                        .child(ui::action("translate-selection", "翻译", move || {
-                            translator.translate()
-                        }))
+                        .child(ui::accent_button(
+                            "translate-selection",
+                            "翻译",
+                            move || translator.translate(),
+                        ))
                         .into_element(),
                 );
             }
-            let width = 380_f32.min(size.width.0);
-            let height = 220_f32.min(size.height.0);
+            let width = 396_f32.min(area_size.width.0);
+            let height = 248_f32.min(area_size.height.0);
             let (x, y) = position(width, height);
             translator.overlay.set(Some(Bounds::new(
                 Point::new(px(x), px(y)),
                 Size::new(px(width), px(height)),
             )));
             let close = translator.clone();
+            let (badge_label, badge_variant) = match &state {
+                ResultState::Loading => ("翻译中", BadgeVariant::Live),
+                ResultState::Ready(_) => ("就绪", BadgeVariant::Outline),
+                ResultState::Failed(_) => ("错误", BadgeVariant::Accent),
+                ResultState::Closed => unreachable!(),
+            };
             let body = match state {
-                ResultState::Loading => ui::secondary("正在翻译…").into_element(),
+                ResultState::Loading => view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(space::S3)
+                    .child(
+                        ely_nsh_base::spinner()
+                            .label("正在翻译")
+                            .variant(SpinnerVariant::Bars)
+                            .size(ElySize::Default),
+                    )
+                    .child(ui::mono_muted("正在翻译…"))
+                    .into_element(),
                 ResultState::Failed(error) => {
                     let translator = translator.clone();
                     view()
-                        .gap_2()
-                        .child(ui::label(error))
-                        .child(ui::action("retry-translation", "重试", move || {
-                            translator.translate()
-                        }))
+                        .flex_1()
+                        .gap(space::S3)
+                        .child(
+                            ely_nsh_base::callout()
+                                .variant(CalloutVariant::Warning)
+                                .title("翻译失败")
+                                .body(error),
+                        )
+                        .child(view().flex_row().justify_end().child(ui::accent_button(
+                            "retry-translation",
+                            "重试",
+                            move || translator.translate(),
+                        )))
                         .into_element()
                 }
-                ResultState::Ready(text) => view()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .gap_2()
-                    .child(
-                        scroll()
-                            .flex_1()
-                            .child(ui::label(text.clone()).select_text()),
-                    )
-                    .child(ui::action("copy-translation", "复制译文", move || {
-                        let _answer = set_clipboard_text(text.clone());
-                    }))
-                    .into_element(),
+                ResultState::Ready(text) => {
+                    #[derive(Clone, Copy, PartialEq, Eq)]
+                    enum CopyState {
+                        Idle,
+                        Copied,
+                        Failed,
+                    }
+                    let copied = signal(CopyState::Idle);
+                    view()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .gap(space::S3)
+                        .child(
+                            scroll()
+                                .flex_1()
+                                .child(ui::body_text(text.clone()).select_text()),
+                        )
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .justify_end()
+                                .pt(space::S2)
+                                .border_t(stroke::HAIRLINE)
+                                .border_color(ui::hairline)
+                                .child(
+                                    ely_nsh_base::button()
+                                        .test_id("copy-translation")
+                                        .label(move || match copied.get() {
+                                            CopyState::Idle => SharedString::from("复制译文"),
+                                            CopyState::Copied => SharedString::from("已复制"),
+                                            CopyState::Failed => {
+                                                SharedString::from("复制失败，重试")
+                                            }
+                                        })
+                                        .variant(ely_nsh_base::ButtonVariant::Outline)
+                                        .size(ElySize::Small)
+                                        .on_press(move || {
+                                            let answer = set_clipboard_text(text.clone());
+                                            spawn(async move {
+                                                let next = match answer.await {
+                                                    nsh_core::element::ClipboardWrite::Failed => {
+                                                        CopyState::Failed
+                                                    }
+                                                    _ => CopyState::Copied,
+                                                };
+                                                copied.set(next);
+                                            });
+                                        }),
+                                ),
+                        )
+                        .into_element()
+                }
                 ResultState::Closed => unreachable!(),
             };
             Some(
@@ -224,24 +289,45 @@ impl Translation {
                     .top(px(y))
                     .w(px(width))
                     .h(px(height))
-                    .p_3()
-                    .gap_2()
-                    .bg(|| theme().popover)
-                    .rounded(|| theme().radius)
-                    .border_1()
-                    .border_color(|| theme().border)
-                    .shadow_md()
+                    .rounded(radius::MICRO)
+                    .border(stroke::BORDER)
+                    .border_color(color::foreground)
+                    .bg(color::card)
+                    .overflow_hidden()
                     .test_id("translation-panel")
                     .child(
                         view()
                             .flex_row()
                             .items_center()
-                            .child(ui::label("译文").app_class("font-semibold").flex_1())
-                            .child(ui::action("close-translation", "关闭", move || {
-                                close.dismiss()
-                            })),
+                            .gap(space::S2)
+                            .h(size::PANEL_HEADER)
+                            .pl(space::S3)
+                            .pr(space::S2)
+                            .border_b(stroke::BORDER)
+                            .border_color(color::foreground)
+                            .child(view().w(stroke::FOCUS).h(space::S4).bg(color::accent))
+                            .child(
+                                ui::title_text("译文")
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .flex_1(),
+                            )
+                            .child(
+                                ely_nsh_base::badge()
+                                    .label(badge_label)
+                                    .variant(badge_variant)
+                                    .size(ElySize::Small),
+                            )
+                            .child(
+                                ely_nsh_base::icon_button()
+                                    .test_id("close-translation")
+                                    .glyph(IconGlyph::Close)
+                                    .label("关闭")
+                                    .variant(IconButtonVariant::Quiet)
+                                    .size(ElySize::Small)
+                                    .on_press(move || close.dismiss()),
+                            ),
                     )
-                    .child(view().flex_1().min_h(px(0.)).child(body))
+                    .child(view().flex_1().min_h(px(0.)).p(space::S3).child(body))
                     .into_element(),
             )
         })

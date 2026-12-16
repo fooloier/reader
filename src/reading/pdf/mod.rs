@@ -6,8 +6,12 @@ mod text_layer;
 use super::{Document as BookDocument, Reading};
 use crate::{ui, ui::pdf_colors};
 use anyhow::{Result, ensure};
-use nsh_base::theme;
+use ely_nsh_base::{
+    BannerVariant,
+    tokens::{color, stroke},
+};
 use nsh_core::{
+    PointerEvents,
     element::{ScrollEvent, open_url},
     prelude::*,
 };
@@ -246,6 +250,14 @@ impl Pane {
             .h(move || px(h * z.get()))
             .bg(pdf_colors::paper())
             .child(image(move || src.get()).w_full().h_full())
+            .child(
+                view()
+                    .absolute()
+                    .inset_0()
+                    .border(stroke::HAIRLINE)
+                    .border_color(ui::hairline)
+                    .pointer_events(PointerEvents::None),
+            )
             .child(dynamic(move || {
                 let mut marks = Vec::new();
                 if let Some((anchor, head)) = reader.selection.get() {
@@ -454,7 +466,7 @@ pub fn pane(reader: Rc<Reading>, book: Arc<BookDocument>) -> impl IntoElement {
     view()
         .flex_1()
         .min_h(px(0.))
-        .bg(|| theme().muted)
+        .bg(color::muted)
         .child(
             scroll()
                 .horizontal()
@@ -482,6 +494,10 @@ pub fn pane(reader: Rc<Reading>, book: Arc<BookDocument>) -> impl IntoElement {
         )
         .child(when(
             move || !error.get().is_empty(),
-            move || ui::label(move || error.get()).p_2(),
+            move || {
+                ely_nsh_base::banner()
+                    .variant(BannerVariant::Warning)
+                    .message(move || SharedString::from(error.get()))
+            },
         ))
 }

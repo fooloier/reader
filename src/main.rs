@@ -16,10 +16,19 @@ fn main() -> anyhow::Result<()> {
         size: (1100, 800),
         ..Default::default()
     };
-    let result = platform::run_app(
-        platform::AppSource::Rust(platform::Root::of::<ReaderApp>()),
-        options,
-    );
+    let mut root = platform::Root::of::<ReaderApp>()
+        .tokens(ely_nsh_base::theme::tokens("orthographic").expect("ELY Orthographic theme"));
+    for asset in ely_nsh_base::assets() {
+        let is_font =
+            asset.kind == nsh_core::element::AssetKind::Font || asset.uri.ends_with(".woff2");
+        if is_font
+            && let Some(path) = asset.source
+            && let Ok(bytes) = std::fs::read(path)
+        {
+            root = root.font(bytes);
+        }
+    }
+    let result = platform::run_app(platform::AppSource::Rust(root), options);
     #[cfg(target_os = "linux")]
     anyhow::ensure!(
         result == platform::gtk4::glib::ExitCode::SUCCESS,

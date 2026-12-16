@@ -49,7 +49,6 @@ jobs:
           nsh package --target linux --out dist
           install -m 644 LICENSE README.md dist/Reader/
           install -m 644 src/reading/pdf/LICENSE dist/Reader/LICENSE-PDF
-          install -m 644 src/ui/icons/LICENSE dist/Reader/LICENSE-LUCIDE
           tar -C dist -czf dist/reader-linux-amd64.tar.gz Reader
           tar -tzf dist/reader-linux-amd64.tar.gz
 

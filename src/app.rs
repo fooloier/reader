@@ -1,10 +1,13 @@
-use crate::ui::Icon;
 use crate::{
     reading::{Document, Reading},
-    settings, shelf, ui,
+    settings, shelf,
+    ui::{self, Glyph},
 };
 use anyhow::Result;
-use nsh_base::theme;
+use ely_nsh_base::{
+    BannerVariant, IconGlyph, Size as ElySize, SpinnerVariant, StatusBarVariant,
+    tokens::{color, space, stroke},
+};
 use nsh_core::{
     element::{desktop, pick_paths, set_color_scheme, set_tokens},
     file_dialog::{FileFilter, OpenDialog},
@@ -50,23 +53,30 @@ impl Component for ReaderApp {
     type Props = ();
     type Event = NoEvent;
     fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
-        set_tokens(ely_nsh_base::theme::tokens("orthographic").expect("ELY Orthographic theme"));
+        if nsh_base::theme().color("ely-disabled").is_none() {
+            set_tokens(
+                ely_nsh_base::theme::tokens("orthographic").expect("ELY Orthographic theme"),
+            );
+        }
         let mut attributes = nsh_core::desktop::WindowAttributes::default();
         attributes.close_on_press = Some(false);
         attributes.min_size = Some(Some(Size::new(px(680.), px(480.))));
+        let ready = computed(|| nsh_base::theme().color("ely-disabled").is_some());
         desktop::window()
             .id("reader")
             .title("Reader 阅读器")
             .default_size(Size::new(px(1100.), px(800.)))
             .attributes(attributes)
-            .content(|| match Boot::load() {
-                Ok(boot) => content(State::new(boot)).into_element(),
-                Err(error) => {
-                    desktop::current_window().on_close_press(|_| desktop::quit());
-                    text(format!("无法打开书库：{error:#}"))
-                        .p_6()
-                        .into_element()
-                }
+            .content(move || {
+                when(ready, || match Boot::load() {
+                    Ok(boot) => content(State::new(boot)).into_element(),
+                    Err(error) => {
+                        desktop::current_window().on_close_press(|_| desktop::quit());
+                        text(format!("无法打开书库：{error:#}"))
+                            .p_6()
+                            .into_element()
+                    }
+                })
             })
     }
 }
@@ -79,13 +89,19 @@ pub(crate) enum Panel {
     Delete(BookId),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StatusTone {
+    Info,
+    Warning,
+}
+
 pub(crate) struct State {
     pub(crate) books: Signal<Vec<Book>>,
     pub(crate) settings: Signal<Settings>,
     pub(crate) workspace: Signal<Workspace>,
     pub(crate) active: Memo<Option<BookId>>,
     pub(crate) panel: Signal<Option<Panel>>,
-    pub(crate) status: Signal<Option<String>>,
+    pub(crate) status: Signal<Option<(StatusTone, String)>>,
     pub(crate) busy: Signal<bool>,
     pub(crate) saving: Signal<bool>,
     pub(crate) paths: AppPaths,
@@ -135,13 +151,21 @@ impl State {
             });
         });
         if !boot.diagnostics.is_empty() {
-            app.message(boot.diagnostics.join("；"));
+            app.warn(boot.diagnostics.join("；"));
         }
         app
     }
 
     pub(crate) fn message(self: &Rc<Self>, message: impl Into<String>) {
-        self.status.set(Some(message.into()));
+        self.notify(StatusTone::Info, message);
+    }
+
+    pub(crate) fn warn(self: &Rc<Self>, message: impl Into<String>) {
+        self.notify(StatusTone::Warning, message);
+    }
+
+    fn notify(self: &Rc<Self>, tone: StatusTone, message: impl Into<String>) {
+        self.status.set(Some((tone, message.into())));
         let epoch = self.status_epoch.get() + 1;
         self.status_epoch.set(epoch);
         let app = self.clone();
@@ -184,7 +208,7 @@ impl State {
                         .submit(move |lib| lib.save_location(id, &location))
                         .await;
                     if let Err(error) = result {
-                        app.message(format!("无法保存阅读位置：{error}"));
+                        app.warn(format!("无法保存阅读位置：{error}"));
                     }
                 }
             })
@@ -198,7 +222,7 @@ impl State {
         let app = self.clone();
         spawn(async move {
             if let Err(error) = job.await {
-                app.message(format!("操作失败：{error}"));
+                app.warn(format!("操作失败：{error}"));
             }
         });
     }
@@ -240,7 +264,7 @@ impl State {
         spawn(async move {
             match job.await {
                 Ok(books) => app.show_books(revision, books),
-                Err(error) => app.message(format!("更新书架失败：{error}")),
+                Err(error) => app.warn(format!("更新书架失败：{error}")),
             }
         });
     }
@@ -295,7 +319,7 @@ impl State {
                     app.import(paths).await
                 }
                 Ok(_) => {}
-                Err(error) => app.message(format!("无法打开文件选择器：{error:?}")),
+                Err(error) => app.warn(format!("无法打开文件选择器：{error:?}")),
             }
             app.busy.set(false);
         });
@@ -333,12 +357,23 @@ impl State {
                         reload(self.clone(), Some(id));
                     }
                 }
-                self.message(format!(
+                let failed = count("failed");
+                let summary = format!(
                     "已导入 {} 本，已恢复 {} 本，跳过 {} 本重复书籍及 {} 项非书籍或嵌套链接，失败 {} 项。{}",
-                    count("imported"), count("restored"), count("duplicate"), count("skipped"), count("failed"), failures.join("；")
-                ));
+                    count("imported"),
+                    count("restored"),
+                    count("duplicate"),
+                    count("skipped"),
+                    failed,
+                    failures.join("；")
+                );
+                if failed > 0 {
+                    self.warn(summary);
+                } else {
+                    self.message(summary);
+                }
             }
-            Err(error) => self.message(format!("导入失败：{error}")),
+            Err(error) => self.warn(format!("导入失败：{error}")),
         }
     }
 
@@ -355,7 +390,7 @@ impl State {
                     app.show_books(revision, books);
                     app.panel.set(None);
                 }
-                Err(error) => app.message(format!("重命名失败：{error}")),
+                Err(error) => app.warn(format!("重命名失败：{error}")),
             }
         });
     }
@@ -374,7 +409,7 @@ impl State {
                     app.close(id);
                     app.show_books(revision, books);
                 }
-                Err(error) => app.message(format!("删除失败：{error}")),
+                Err(error) => app.warn(format!("删除失败：{error}")),
             }
         });
     }
@@ -404,7 +439,7 @@ impl State {
                 Err(error) => {
                     desktop::cancel_quit_request();
                     app.saving.set(false);
-                    app.message(format!("退出保存失败：{error}。请检查数据目录后重试退出。"));
+                    app.warn(format!("退出保存失败：{error}。请检查数据目录后重试退出。"));
                 }
             }
         });
@@ -492,62 +527,71 @@ fn content(app: Rc<State>) -> impl IntoElement {
         .flex_1()
         .min_w(px(680.))
         .min_h(px(480.))
-        .bg(|| theme().background)
+        .bg(color::background)
         .child(
-            scroll().horizontal().flex_shrink_0().h(px(42.)).child(
-                nsh_base::tabs()
-                    .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .py_1()
-                    .test_id("book-tabs")
-                    .child(
-                        ui::tab_group(move || active.get().is_none()).child(
-                            ui::tab("shelf-tab", "书架", {
+            view()
+                .flex_row()
+                .flex_shrink_0()
+                .items_end()
+                .h(px(42.))
+                .bg(color::background)
+                .border_b(stroke::BORDER)
+                .border_color(color::foreground)
+                .child(ui::brand_mark())
+                .child(
+                    scroll().horizontal().flex_1().h_full().child(
+                        nsh_base::tabs()
+                            .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+                            .flex_row()
+                            .items_end()
+                            .h_full()
+                            .gap(space::S1)
+                            .px(space::S2)
+                            .test_id("book-tabs")
+                            .child(ui::folder_tab_group(move || active.get().is_none()).child(
+                                ui::folder_tab_button(
+                                    "shelf-tab",
+                                    "书架",
+                                    move || active.get().is_none(),
+                                    {
+                                        let app = app.clone();
+                                        move || app.activate(None)
+                                    },
+                                ),
+                            ))
+                            .child(dynamic({
                                 let app = app.clone();
-                                move || app.activate(None)
-                            })
-                            .selected(move || active.get().is_none()),
-                        ),
-                    )
-                    .child(dynamic({
-                        let app = app.clone();
-                        move || {
-                            tabs.get()
-                                .into_iter()
-                                .map(|(id, title)| {
-                                    let close_title = format!("关闭《{title}》");
-                                    let app = app.clone();
-                                    ui::tab_group(move || active.get() == Some(id))
-                                        .child(
-                                            ui::tab(&format!("tab-{}", id.0), title, {
-                                                let app = app.clone();
-                                                move || app.activate(Some(id))
-                                            })
-                                            .pr_1()
-                                            .selected(move || active.get() == Some(id)),
-                                        )
-                                        .child(
-                                            ui::tool(
-                                                &format!("close-{}", id.0),
-                                                close_title,
-                                                || Icon::Close,
-                                                move || app.close(id),
-                                            )
-                                            .w_6()
-                                            .h_6()
-                                            .mr_1()
-                                            .opacity(0.)
-                                            .group_hover(|s| s.opacity(1.))
-                                            .focus_visible(|s| s.opacity(1.)),
-                                        )
-                                })
-                                .collect::<Vec<_>>()
-                        }
-                    })),
-            ),
+                                move || {
+                                    tabs.get()
+                                        .into_iter()
+                                        .map(|(id, title)| {
+                                            let close_title = format!("关闭《{title}》");
+                                            let app = app.clone();
+                                            let is_active = move || active.get() == Some(id);
+                                            ui::folder_tab_group(is_active)
+                                                .child(
+                                                    ui::folder_tab_button(
+                                                        &format!("tab-{}", id.0),
+                                                        title,
+                                                        is_active,
+                                                        {
+                                                            let app = app.clone();
+                                                            move || app.activate(Some(id))
+                                                        },
+                                                    )
+                                                    .pr(space::S1),
+                                                )
+                                                .child(ui::tab_close_button(
+                                                    &format!("close-{}", id.0),
+                                                    close_title,
+                                                    move || app.close(id),
+                                                ))
+                                        })
+                                        .collect::<Vec<_>>()
+                                }
+                            })),
+                    ),
+                ),
         )
         .child(toolbar(app.clone()))
         .child(
@@ -571,7 +615,19 @@ fn content(app: Rc<State>) -> impl IntoElement {
                         None => shelf::view(app.clone()).into_element(),
                         Some(_) => match reading.get() {
                             Some(reader) => reader.view().into_element(),
-                            None => ui::secondary("正在打开书籍…").p_6().into_element(),
+                            None => view()
+                                .flex_1()
+                                .items_center()
+                                .justify_center()
+                                .gap(space::S3)
+                                .child(
+                                    ely_nsh_base::spinner()
+                                        .label("正在打开书籍")
+                                        .variant(SpinnerVariant::Blocks)
+                                        .size(ElySize::Large),
+                                )
+                                .child(ui::mono_muted("正在打开书籍…"))
+                                .into_element(),
                         },
                     }
                 })))
@@ -580,7 +636,7 @@ fn content(app: Rc<State>) -> impl IntoElement {
                     move || match panel.get() {
                         Some(Panel::Settings) => active
                             .get()
-                            .map(|_| settings::view(app.clone()).into_element()),
+                            .map(|_| settings::reading_panel(app.clone()).into_element()),
                         Some(Panel::Rename(id)) => {
                             shelf::rename_dialog(app.clone(), id).map(|value| value.into_element())
                         }
@@ -594,27 +650,39 @@ fn content(app: Rc<State>) -> impl IntoElement {
         .child(when(move || status.get().is_some(), {
             let app = app.clone();
             move || {
-                ui::toolbar()
-                    .child(
-                        ui::label(move || status.get().unwrap_or_default())
-                            .flex_1()
-                            .app_class("line-clamp-3")
-                            .test_id("app-status"),
-                    )
-                    .child(ui::action("dismiss-status", "关闭", {
-                        let app = app.clone();
-                        move || app.status.set(None)
-                    }))
+                view().test_id("app-status").child(
+                    ely_nsh_base::banner()
+                        .message(move || {
+                            SharedString::from(status.get().map(|(_, msg)| msg).unwrap_or_default())
+                        })
+                        .dismiss("关闭")
+                        .variant(move || match status.get() {
+                            Some((StatusTone::Warning, _)) => BannerVariant::Warning,
+                            _ => BannerVariant::Info,
+                        })
+                        .on_dismiss({
+                            let app = app.clone();
+                            move || app.status.set(None)
+                        }),
+                )
             }
         }))
+        .child(status_bar(app.clone()))
         .child(when(saving, || {
             view()
                 .absolute()
                 .inset_0()
                 .items_center()
                 .justify_center()
-                .bg(|| theme().background)
-                .child(ui::label("正在保存阅读位置和设置，请稍候…"))
+                .gap(space::S4)
+                .bg(color::background)
+                .child(
+                    ely_nsh_base::spinner()
+                        .label("正在保存")
+                        .variant(SpinnerVariant::Blocks)
+                        .size(ElySize::Large),
+                )
+                .child(ui::title_text("正在保存阅读位置和设置，请稍候…"))
         }))
 }
 
@@ -763,59 +831,66 @@ fn toolbar(app: Rc<State>) -> impl IntoElement {
     let busy = app.busy;
     let panel = app.panel;
     let preferences = app.settings;
-    ui::toolbar()
+    ui::toolbar_strip()
         .child(
             ui::toolbar_group()
                 .child(
-                    ui::tool("import-files", "导入文件…", || Icon::File, {
-                        let app = app.clone();
-                        move || app.choose_import(false)
-                    })
+                    ui::tool_button(
+                        "import-files",
+                        "导入文件…",
+                        || Glyph::Ely(IconGlyph::File),
+                        {
+                            let app = app.clone();
+                            move || app.choose_import(false)
+                        },
+                    )
                     .disabled(busy),
                 )
                 .child(
-                    ui::tool("import-folder", "导入文件夹…", || Icon::Folder, {
-                        let app = app.clone();
-                        move || app.choose_import(true)
-                    })
+                    ui::tool_button(
+                        "import-folder",
+                        "导入文件夹…",
+                        || Glyph::Ely(IconGlyph::Folder),
+                        {
+                            let app = app.clone();
+                            move || app.choose_import(true)
+                        },
+                    )
                     .disabled(busy),
                 ),
         )
-        .child(
-            ui::toolbar_group()
-                .child(ui::toolbar_divider())
-                .child(dynamic({
-                    let app = app.clone();
-                    move || match active.get() {
-                        None => shelf::layout_button(app.clone()).into_element(),
-                        Some(_) => ui::toolbar_group()
-                            .child(
-                                ui::tool("toc", "书签", || Icon::Contents, {
-                                    let app = app.clone();
-                                    move || app.toggle_panel(Panel::Contents)
-                                })
-                                .selected(move || panel.get() == Some(Panel::Contents)),
-                            )
-                            .child(dynamic({
-                                let reading = app.reading;
-                                move || reading.get().map(|reader| reader.toolbar().into_element())
-                            }))
-                            .into_element(),
-                    }
-                })),
-        )
+        .child(ui::toolbar_divider())
+        .child(dynamic({
+            let app = app.clone();
+            move || match active.get() {
+                None => shelf::layout_button(app.clone()).into_element(),
+                Some(_) => ui::toolbar_group()
+                    .child(
+                        ui::tool_button("toc", "书签", || Glyph::Sidebar, {
+                            let app = app.clone();
+                            move || app.toggle_panel(Panel::Contents)
+                        })
+                        .selected(move || panel.get() == Some(Panel::Contents)),
+                    )
+                    .child(dynamic({
+                        let reading = app.reading;
+                        move || reading.get().map(|reader| reader.toolbar().into_element())
+                    }))
+                    .into_element(),
+            }
+        }))
         .child(view().flex_1())
+        .child(ui::toolbar_divider())
         .child(
             ui::toolbar_group()
-                .child(ui::toolbar_divider())
-                .child(ui::tool(
+                .child(ui::tool_button(
                     "theme",
                     "切换明暗主题",
                     move || {
                         if preferences.with(|s| s.appearance) == Appearance::Light {
-                            Icon::Moon
+                            Glyph::Moon
                         } else {
-                            Icon::Sun
+                            Glyph::Sun
                         }
                     },
                     {
@@ -824,15 +899,120 @@ fn toolbar(app: Rc<State>) -> impl IntoElement {
                     },
                 ))
                 .child(
-                    ui::tool(
+                    ui::tool_button(
                         "settings",
                         "设置…",
-                        || Icon::Settings,
+                        || Glyph::Ely(IconGlyph::Settings),
                         move || app.toggle_panel(Panel::Settings),
                     )
                     .selected(move || panel.get() == Some(Panel::Settings)),
                 ),
         )
+}
+
+fn status_bar(app: Rc<State>) -> impl IntoElement {
+    let active = app.active;
+    let books = app.books;
+    let settings = app.settings;
+    let busy = app.busy;
+    let reading = app.reading;
+    ely_nsh_base::status_bar()
+        .label("状态栏")
+        .variant(StatusBarVariant::Bar)
+        .message(move || {
+            if busy.get() {
+                return SharedString::from("正在导入书籍…");
+            }
+            match active.get() {
+                None => SharedString::from("书库就绪"),
+                Some(id) => books
+                    .with(|list| {
+                        list.iter()
+                            .find(|book| book.id == id)
+                            .map(|book| SharedString::from(book.display_title.clone()))
+                    })
+                    .unwrap_or_else(|| SharedString::from("阅读中")),
+            }
+        })
+        .items(move || match active.get() {
+            None => vec!["藏书".into(), "视图".into(), "外观".into()],
+            Some(id) => {
+                let is_pdf = books.with(|list| {
+                    list.iter()
+                        .find(|book| book.id == id)
+                        .is_some_and(|book| book.format == Format::Pdf)
+                });
+                vec![
+                    "格式".into(),
+                    "进度".into(),
+                    if is_pdf {
+                        "缩放".into()
+                    } else {
+                        "字号".into()
+                    },
+                    "外观".into(),
+                ]
+            }
+        })
+        .values(move || {
+            let appearance = match settings.with(|s| s.appearance) {
+                Appearance::Light => SharedString::from("浅色"),
+                Appearance::Dark => SharedString::from("深色"),
+            };
+            match active.get() {
+                None => {
+                    let count = books.with(Vec::len);
+                    let layout = match settings.with(|s| s.shelf) {
+                        reader_core::ShelfLayout::Cards => SharedString::from("卡片"),
+                        reader_core::ShelfLayout::List => SharedString::from("列表"),
+                    };
+                    vec![
+                        SharedString::from(format!("{count} 本")),
+                        layout,
+                        appearance,
+                    ]
+                }
+                Some(id) => {
+                    let format = books.with(|list| {
+                        list.iter()
+                            .find(|book| book.id == id)
+                            .map(|book| book.format)
+                    });
+                    let format_label = match format {
+                        Some(Format::Pdf) => SharedString::from("PDF"),
+                        Some(Format::Epub) => SharedString::from("EPUB"),
+                        None => SharedString::from("--"),
+                    };
+                    let progress = reading
+                        .get()
+                        .map(|r| r.progress_text())
+                        .unwrap_or_else(|| SharedString::from("--"));
+                    let metric = match format {
+                        Some(Format::Pdf) => reading
+                            .get()
+                            .map(|r| {
+                                SharedString::from(format!("{}%", ui::zoom_percent(r.zoom.get())))
+                            })
+                            .unwrap_or_else(|| SharedString::from("--")),
+                        _ => SharedString::from(format!("{:.0}pt", settings.with(|s| s.epub.size))),
+                    };
+                    vec![format_label, progress, metric, appearance]
+                }
+            }
+        })
+        .on_select(move |index: &u32| match (active.get_untracked(), *index) {
+            (None, 1) => app.configure(|s| {
+                s.shelf = match s.shelf {
+                    reader_core::ShelfLayout::Cards => reader_core::ShelfLayout::List,
+                    reader_core::ShelfLayout::List => reader_core::ShelfLayout::Cards,
+                };
+            }),
+            (None, 2) => settings::toggle_theme(&app),
+            (Some(_), 1) => app.toggle_panel(Panel::Contents),
+            (Some(_), 2) => app.toggle_panel(Panel::Settings),
+            (Some(_), 3) => settings::toggle_theme(&app),
+            _ => {}
+        })
 }
 
 pub(crate) fn format_of(app: &State) -> Option<Format> {

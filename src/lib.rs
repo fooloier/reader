@@ -10,6 +10,7 @@ use nsh_core::prelude::*;
 #[native_module("reader/native")]
 fn native(registry: &mut Registry) {
     registry.register::<ReaderApp>();
+    registry.assets(ely_nsh_base::assets());
 }
 
 #[nsh_core::element::native_components(linux)]

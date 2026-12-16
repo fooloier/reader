@@ -1,5 +1,9 @@
 use super::{Document, Reading};
 use crate::ui;
+use ely_nsh_base::{
+    EmptyStateVariant,
+    tokens::{color, space},
+};
 use nsh_base::{
     text_view::{PartStyle, TextViewLinkPressEvent, TextViewStyles, text_view},
     theme,
@@ -24,7 +28,6 @@ struct Pane {
     scroll: ElementRef,
     selectable: ElementRef,
     tops: RefCell<Vec<Option<f32>>>,
-    origin: Cell<f32>,
     offset: Cell<f32>,
     width: Cell<f32>,
     pending: Cell<Option<usize>>,
@@ -144,7 +147,6 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
             scroll: element_ref(),
             selectable: element_ref(),
             tops: RefCell::new(vec![None; epub.chapters[index].blocks.len()]),
-            origin: Cell::new(0.),
             offset: Cell::new(0.),
             width: Cell::new(0.),
             pending: Cell::new(Some(anchor)),
@@ -174,8 +176,7 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
         let content = nsh_core::prelude::view()
             .w_full()
             .max_w(px(style.width))
-            .px_6()
-            .py_4()
+            .px(space::S5)
             .gap(px(16. * style.paragraph_gap))
             .selectable(true)
             .element_ref(&pane.selectable)
@@ -188,7 +189,6 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
                         p.invalidate();
                         p.selectable.clear_selection();
                     }
-                    p.origin.set(b.origin.y.0);
                     p.restore();
                 }
             })
@@ -233,7 +233,7 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
                                 nsh_core::element::StyleRefinement::default()
                                     .text_size(px(style.size))
                                     .line_height(px(style.size * style.line_height))
-                                    .text_color(|| theme().foreground)
+                                    .text_color(color::foreground)
                                     .font_family(font.clone().unwrap_or_else(|| {
                                         theme()
                                             .font_sans
@@ -251,7 +251,7 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
                             .on_layout({
                                 let p = p.clone();
                                 move |b: &Bounds<Points>| {
-                                    let next = b.origin.y.0 - p.origin.get();
+                                    let next = b.origin.y.0;
                                     let previous = p.tops.borrow_mut()[i].replace(next);
                                     if previous != Some(next) && p.pending.get() == Some(i) {
                                         p.restore();
@@ -280,7 +280,7 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
                                                     .label(SharedString::from(img.0.alt.clone()))
                                                     .into_element(),
                                                 None => {
-                                                    ui::secondary(img.0.alt.clone()).into_element()
+                                                    ui::muted_text(img.0.alt.clone()).into_element()
                                                 }
                                             }
                                         },
@@ -289,7 +289,12 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
                     }),
             )
             .when(epub.chapters[index].blocks.is_empty(), |view| {
-                view.child(ui::secondary("本章没有正文，可前往下一章"))
+                view.child(
+                    ely_nsh_base::empty_state()
+                        .variant(EmptyStateVariant::Inline)
+                        .title("空白章节")
+                        .body("本章没有正文，可前往下一章"),
+                )
             });
         super::scroll::vertical(pane.scroll)
             .test_id("epub-scroll")
@@ -303,6 +308,7 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
                 nsh_core::prelude::view()
                     .w_full()
                     .items_center()
+                    .py(space::S5)
                     .child(content),
             )
     })

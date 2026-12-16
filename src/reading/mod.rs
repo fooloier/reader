@@ -5,9 +5,12 @@ mod translation;
 
 use crate::{
     app::State,
-    ui::{self, Icon},
+    ui::{self, Glyph},
 };
 use anyhow::Result;
+use ely_nsh_base::{
+    CalloutVariant, EmptyStateVariant, IconGlyph, TableOfContentsVariant, tokens::space,
+};
 use nsh_core::prelude::*;
 use reader_core::{Book, BookId, Format, Location, PdfSettings};
 use reader_runtime::epub::{EpubBook, encode_component};
@@ -113,14 +116,32 @@ impl Reading {
         })
     }
 
+    pub fn progress_text(&self) -> SharedString {
+        let count = self.document.as_ref().map_or(0, |doc| doc.count());
+        if count > 0 {
+            SharedString::from(format!("{} / {count}", self.position.get().0 + 1))
+        } else {
+            SharedString::from("--")
+        }
+    }
+
     pub fn view(self: &Rc<Self>) -> impl IntoElement {
         let pane = match &self.document {
             Ok(doc) => match doc.as_ref() {
                 Document::Pdf(_) => pdf::pane(self.clone(), doc.clone()).into_element(),
                 Document::Epub(_) => epub::pane(self.clone(), doc.clone()).into_element(),
             },
-            Err(error) => ui::label(format!("无法打开书籍：{error}"))
-                .p_6()
+            Err(error) => view()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .p(space::S5)
+                .child(
+                    ely_nsh_base::callout()
+                        .variant(CalloutVariant::Warning)
+                        .title("无法打开书籍")
+                        .body(error.clone()),
+                )
                 .into_element(),
         };
         let area = element_ref();
@@ -204,68 +225,84 @@ impl Reading {
         let pdf = matches!(self.document.as_deref(), Ok(Document::Pdf(_)));
         ui::toolbar_group()
             .child(
-                ui::tool("previous", "上一页或上一章", || Icon::Previous, {
-                    let reader = self.clone();
-                    move || reader.step(false)
-                })
+                ui::tool_button(
+                    "previous",
+                    "上一页或上一章",
+                    || Glyph::Ely(IconGlyph::Previous),
+                    {
+                        let reader = self.clone();
+                        move || reader.step(false)
+                    },
+                )
                 .disabled(move || position.get().0 == 0),
             )
             .child(
-                ui::tool("next", "下一页或下一章", || Icon::Next, {
-                    let reader = self.clone();
-                    move || reader.step(true)
-                })
+                ui::tool_button(
+                    "next",
+                    "下一页或下一章",
+                    || Glyph::Ely(IconGlyph::Next),
+                    {
+                        let reader = self.clone();
+                        move || reader.step(true)
+                    },
+                )
                 .disabled(move || position.get().0 + 1 >= count),
             )
             .when(count > 0, |row| {
-                row.child(
-                    ui::secondary(move || format!("{} / {count}", position.get().0 + 1))
-                        .px_2()
-                        .test_id("reading-progress"),
-                )
+                row.child(ui::readout_pill("reading-progress", move || {
+                    SharedString::from(format!("{} / {count}", position.get().0 + 1))
+                }))
             })
             .when(pdf, |row| {
-                row.child(
-                    ui::tool("zoom-out", "缩小 PDF", || Icon::Minus, {
-                        let app = app.clone();
-                        move || {
-                            app.configure(|s| {
-                                s.pdf = PdfSettings::Zoom((zoom.get_untracked() - 0.25).max(0.25))
-                            })
-                        }
-                    })
-                    .disabled(move || zoom.get() <= 0.25),
-                )
-                .child(
-                    ui::secondary(move || format!("{:.0}%", zoom.get() * 100.)).test_id("pdf-zoom"),
-                )
-                .child(
-                    ui::tool("zoom-in", "放大 PDF", || Icon::Plus, {
-                        let app = app.clone();
-                        move || {
-                            app.configure(|s| {
-                                s.pdf = PdfSettings::Zoom((zoom.get_untracked() + 0.25).min(4.))
-                            })
-                        }
-                    })
-                    .disabled(move || zoom.get() >= 4.),
-                )
-                .child(
-                    ui::tool("toolbar-fit-width", "适合宽度", || Icon::FitWidth, {
-                        let app = app.clone();
-                        move || app.configure(|s| s.pdf = PdfSettings::FitWidth)
-                    })
-                    .selected(move || settings.with(|s| s.pdf == PdfSettings::FitWidth)),
-                )
-                .child(
-                    ui::tool(
-                        "toolbar-fit-page",
-                        "适合整页",
-                        || Icon::FitPage,
-                        move || app.configure(|s| s.pdf = PdfSettings::FitPage),
+                row.child(ui::toolbar_divider())
+                    .child(
+                        ui::tool_button(
+                            "zoom-out",
+                            "缩小 PDF",
+                            || Glyph::Ely(IconGlyph::Minus),
+                            {
+                                let app = app.clone();
+                                move || {
+                                    app.configure(|s| {
+                                        s.pdf = PdfSettings::Zoom(
+                                            (zoom.get_untracked() - 0.25).max(0.25),
+                                        )
+                                    })
+                                }
+                            },
+                        )
+                        .disabled(move || zoom.get() <= 0.25),
                     )
-                    .selected(move || settings.with(|s| s.pdf == PdfSettings::FitPage)),
-                )
+                    .child(ui::readout_pill("pdf-zoom", move || {
+                        SharedString::from(format!("{}%", ui::zoom_percent(zoom.get())))
+                    }))
+                    .child(
+                        ui::tool_button("zoom-in", "放大 PDF", || Glyph::Ely(IconGlyph::Plus), {
+                            let app = app.clone();
+                            move || {
+                                app.configure(|s| {
+                                    s.pdf = PdfSettings::Zoom((zoom.get_untracked() + 0.25).min(4.))
+                                })
+                            }
+                        })
+                        .disabled(move || zoom.get() >= 4.),
+                    )
+                    .child(
+                        ui::tool_button("toolbar-fit-width", "适合宽度", || Glyph::FitWidth, {
+                            let app = app.clone();
+                            move || app.configure(|s| s.pdf = PdfSettings::FitWidth)
+                        })
+                        .selected(move || settings.with(|s| s.pdf == PdfSettings::FitWidth)),
+                    )
+                    .child(
+                        ui::tool_button(
+                            "toolbar-fit-page",
+                            "适合整页",
+                            || Glyph::Ely(IconGlyph::Maximize),
+                            move || app.configure(|s| s.pdf = PdfSettings::FitPage),
+                        )
+                        .selected(move || settings.with(|s| s.pdf == PdfSettings::FitPage)),
+                    )
             })
     }
 
@@ -274,43 +311,70 @@ impl Reading {
             .document
             .as_ref()
             .map_or_else(|_| vec![], |doc| doc.entries());
-        let positions: Vec<_> = entries.iter().map(|entry| entry.position).collect();
+        let positions = Rc::new(
+            entries
+                .iter()
+                .map(|entry| entry.position)
+                .collect::<Vec<_>>(),
+        );
+        let headings: Vec<SharedString> = entries
+            .iter()
+            .map(|entry| SharedString::from(entry.title.clone()))
+            .collect();
+        let levels: Vec<u32> = entries
+            .iter()
+            .map(|entry| entry.depth.min(6) as u32)
+            .collect();
         let position = self.position;
-        let current = computed(move || active_bookmark(positions.iter().copied(), position.get()));
-        ui::panel()
-            .border_r_1()
-            .test_id("bookmark-panel")
-            .child(
-                ui::toolbar()
-                    .child(ui::label("书签").app_class("font-semibold").flex_1())
-                    .child(ui::action("close-bookmarks", "关闭", {
-                        let app = app.clone();
-                        move || app.panel.set(None)
-                    })),
-            )
-            .child(
-                scroll().flex_1().child(
-                    view()
-                        .p_3()
-                        .gap_1()
-                        .when(entries.is_empty(), |view| {
-                            view.child(ui::secondary("此书没有可跳转的书签"))
-                        })
-                        .children(entries.into_iter().enumerate().map(|(i, entry)| {
-                            let reader = self.clone();
-                            let app = app.clone();
-                            view().pl(px((entry.depth.min(10) * 12) as f32)).child(
-                                ui::action(&format!("bookmark-{i}"), entry.title, move || {
-                                    reader.jump(entry.position.0, entry.position.1);
+        let current = computed({
+            let positions = positions.clone();
+            move || active_bookmark(positions.iter().copied(), position.get())
+        });
+        let close_app = app.clone();
+        let body = if entries.is_empty() {
+            view()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .p(space::S3)
+                .child(
+                    ely_nsh_base::empty_state()
+                        .variant(EmptyStateVariant::Inline)
+                        .title("暂无书签")
+                        .body("此书没有可跳转的书签"),
+                )
+                .into_element()
+        } else {
+            let reader = self.clone();
+            scroll()
+                .flex_1()
+                .child(
+                    view().p(space::S4).child(
+                        ely_nsh_base::table_of_contents()
+                            .title(format!("共 {} 项", entries.len()))
+                            .variant(TableOfContentsVariant::Rail)
+                            .headings(headings)
+                            .levels(levels)
+                            .current(move || current.get().map_or(u32::MAX, |i| i as u32))
+                            .label("当前：{heading}")
+                            .on_jump(move |index: &u32| {
+                                if let Some(&(page, block)) = positions.get(*index as usize) {
+                                    reader.jump(page, block);
                                     app.panel.set(None);
-                                })
-                                .selected(move || current.get() == Some(i))
-                                .items_start()
-                                .w_full(),
-                            )
-                        })),
-                ),
-            )
+                                }
+                            }),
+                    ),
+                )
+                .into_element()
+        };
+        ui::side_panel(
+            "bookmark-panel",
+            "书签",
+            "close-bookmarks",
+            true,
+            move || close_app.panel.set(None),
+            body,
+        )
     }
 }
 
