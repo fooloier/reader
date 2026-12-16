@@ -974,16 +974,19 @@ fn status_bar(app: Rc<State>) -> impl IntoElement {
                     Some(Format::Epub) => SharedString::from("EPUB"),
                     None => SharedString::from("--"),
                 };
-                let progress = reading
-                    .get()
+                let session = reading.get();
+                let progress = session
+                    .as_ref()
                     .map(|r| r.progress_text())
                     .unwrap_or_else(|| SharedString::from("--"));
-                let metric = match format {
-                    Some(Format::Pdf) => reading
-                        .get()
-                        .map(|r| SharedString::from(format!("{}%", ui::zoom_percent(r.zoom.get()))))
-                        .unwrap_or_else(|| SharedString::from("--")),
-                    _ => SharedString::from(format!("{:.0}pt", settings.with(|s| s.epub.size))),
+                let metric = match (format, session) {
+                    (Some(Format::Pdf), Some(r)) => {
+                        SharedString::from(format!("{}%", ui::zoom_percent(r.zoom.get())))
+                    }
+                    (Some(Format::Epub), Some(r)) => {
+                        SharedString::from(format!("{:.0}pt", r.epub_style.with(|s| s.size)))
+                    }
+                    _ => SharedString::from("--"),
                 };
                 vec![format_label, progress, metric]
             }
@@ -999,11 +1002,4 @@ fn status_bar(app: Rc<State>) -> impl IntoElement {
             (Some(_), 2) => app.toggle_panel(Panel::Settings),
             _ => {}
         })
-}
-
-pub(crate) fn format_of(app: &State) -> Option<Format> {
-    app.active
-        .get()
-        .and_then(|id| app.book(id))
-        .map(|book| book.format)
 }

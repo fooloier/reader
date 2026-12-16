@@ -86,8 +86,11 @@ class LibraryTests(RuntimeCase):
     def test_rename_position_duplicate_restart_delete_source_untouched(self):
         source, book_id = self.import_epub()
         original = source.read_bytes()
-        location = {"format": "epub", "href": "/OPS/one.xhtml", "anchor": "p30"}
+        style = dict(self.command(op="settings")["epub"], size=24, width=640)
+        location = {"format": "epub", "href": "/OPS/one.xhtml", "anchor": "p30", "view": style}
         self.command(op="position", id=book_id, location=location)
+        invalid = dict(location, view=dict(style, size=0))
+        self.assertFalse(self.commands({"op": "position", "id": book_id, "location": invalid})[0]["ok"])
         book = self.command(op="rename", id=book_id, title="我的书名")
         self.assertIn("我的书名", book["filename"])
         self.assertEqual(book["metadata"]["title"], "测试书籍")
@@ -136,6 +139,20 @@ class LibraryTests(RuntimeCase):
         invalid = dict(settings, pdf={"mode": "zoom", "value": -1})
         self.assertFalse(self.commands({"op": "settings", "value": invalid})[0]["ok"])
         self.assertFalse(self.commands({"op": "position", "id": book_id, "location": {"format": "pdf", "page": 2, "fraction": 0.4}})[0]["ok"])
+
+    def test_pdf_view_preserves_legacy_location_and_survives_rename(self):
+        source = self.sources / "book.pdf"
+        pdf(source)
+        book_id = self.command(op="import", paths=[str(source)])[0]["id"]
+        location = {"format": "pdf", "page": 1, "fraction": 0.5}
+        self.command(op="position", id=book_id, location=location)
+        self.assertEqual(self.command(op="books")[0]["location"], location)
+        location["view"] = {"mode": "zoom", "value": 1.25}
+        self.command(op="position", id=book_id, location=location)
+        self.command(op="rename", id=book_id, title="Renamed PDF")
+        invalid = dict(location, view={"mode": "zoom", "value": 5.0})
+        self.assertFalse(self.commands({"op": "position", "id": book_id, "location": invalid})[0]["ok"])
+        self.assertEqual(self.command(op="books")[0]["location"], location)
 
     def test_recovery_cleans_only_staging_and_preserves_orphans(self):
         self.import_epub()

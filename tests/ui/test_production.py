@@ -5,7 +5,7 @@ import re
 import threading
 import time
 
-from support import ROOT, ARTIFACTS, epub, pdf
+from support import ROOT, ARTIFACTS, bookmarked_epub, epub, pdf
 from ui.wayland import WaylandDesktop
 
 
@@ -45,6 +45,70 @@ class Desktop(WaylandDesktop):
 
     def wait_pdf_page(self, page):
         self.wait_text(f"Reader page {page} selectable text", crop="1100x220+0+90", psm=11)
+
+    def wait_pdf_zoom(self, percent):
+        self.wait_text(f"{percent}%", crop="40x22+316+53", psm=7)
+
+    def reading_pixels(self):
+        return self.run_command("magick", "png:-", "-depth", "8", "gray:-",
+                                input=self.image("360x210+250+100")).stdout
+
+    def test_pdf_bookmarks_center_on_open(self):
+        book = self.root / "sections.pdf"
+        titles = [(f"Section {i + 1}" + (" with a long heading that wraps across lines" if i % 3 == 0 else ""), i)
+                  for i in range(60)]
+        pdf(book, pages=60, bookmarks=titles)
+        self.check_bookmark_center(book, {"format": "pdf", "page": 30, "fraction": 0.0},
+                                   "Reader page 31", "Reader page 32")
+
+    def test_epub_bookmarks_center_on_open(self):
+        book = self.root / "sections.epub"
+        bookmarked_epub(book)
+        self.check_bookmark_center(book, {"format": "epub", "href": "/OPS/one.xhtml", "anchor": "p30"},
+                                   "Paragraph 30.", "Paragraph 31.")
+
+    def check_bookmark_center(self, book, location, initial, following):
+        _, books = self.driver({"op": "import", "paths": [str(book)]}, {"op": "books"})
+        book_id = books[0]["id"]
+        self.driver({"op": "position", "id": book_id, "location": location},
+                    {"op": "workspace", "value": {"tabs": [book_id], "active": book_id}})
+        self.start("reading")
+        self.wait_text(initial, crop="1100x140+0+86", psm=11)
+
+        panel_top = 126
+        panel_height = self.height - panel_top - 32
+
+        def marker_center():
+            rail = self.run_command("magick", "png:-", "-depth", "8", "rgb:-",
+                                    input=self.image(f"1x{panel_height}+17+{panel_top}")).stdout
+            rows = [i for i, (r, g) in enumerate(zip(rail[::3], rail[1::3])) if r > g + 100]
+            self.assertTrue(rows, "当前书签不在可见区域内")
+            return (rows[0] + rows[-1] + 1) / 2
+
+        def open_panel(name):
+            self.click(112, 63)
+            time.sleep(.35)
+            self.capture(name)
+            self.assertAlmostEqual(marker_center(), panel_height / 2, delta=2)
+
+        open_panel("open")
+        self.move(120, 450)
+        self.wheel()
+        time.sleep(.3)
+        self.assertLess(marker_center(), panel_height / 2)
+        self.key("Escape")
+        open_panel("reopen")
+        self.click(75, panel_top + panel_height // 2 + 26)
+        self.wait_text(following, crop="1100x140+0+86", psm=11)
+        time.sleep(.25)
+        self.capture("jump")
+        self.assertGreater(marker_center(), panel_height / 2)
+        self.quit()
+        books, = self.driver({"op": "books"})
+        if location["format"] == "pdf":
+            self.assertEqual(books[0]["location"]["page"], 31)
+        else:
+            self.assertEqual(books[0]["location"]["anchor"], "p31")
 
     def prepare_books(self):
         source = self.root / "book.pdf"
@@ -125,7 +189,7 @@ class Desktop(WaylandDesktop):
                 self.assert_bottom_stroke(f"24x22+466+{240 + row * 22}", f"译文「{glyph}」")
         self.move(560, 304)
         for _ in range(2):
-            self.send_input("wheel")
+            self.wheel()
             time.sleep(.15)
         self.wait_text("End of translation", crop="300x136+466+240")
         self.click(800, 405)
@@ -204,8 +268,10 @@ class Desktop(WaylandDesktop):
         self.wait_pdf_page(2)
         self.click(112, 63)
         self.wait_text("Section Three", crop="120x23+24+192", psm=7)
-        self.click(76, 203)
-        self.wait_pdf_page(3)
+        for y, page in ((203, 3), (179, 1), (203, 3)):
+            self.click(76, y)
+            self.wait_pdf_page(page)
+        self.key("Escape")
         self.click(450, 63)
         self.wait_pdf_page(3)
         self.capture("fit-page")
@@ -213,10 +279,13 @@ class Desktop(WaylandDesktop):
         time.sleep(.3)
         self.drag(280, 190, 680, 190)
         self.capture("dark-selection")
+        self.key("ctrl+c")
+        self.assertIn("3 selectable text", self.clipboard())
         self.quit(window_close=True)
         books, workspace, settings = self.driver({"op": "books"}, {"op": "workspace"}, {"op": "settings"})
-        self.assertEqual(settings["pdf"], {"mode": "fit_page"})
+        self.assertEqual(settings["pdf"], {"mode": "zoom", "value": 1.0})
         locations = {book["id"]: book["location"] for book in books}
+        self.assertEqual(locations[ids["pdf"]]["view"], {"mode": "fit_page"})
         self.assertEqual(locations[ids["pdf"]]["page"], 2)
         self.assertEqual(locations[ids["epub"]], background)
         self.assertEqual(workspace, {"tabs": [ids["pdf"], ids["epub"]], "active": ids["pdf"]})
@@ -224,6 +293,90 @@ class Desktop(WaylandDesktop):
         self.wait_pdf_page(3)
         self.capture("restored-pdf")
         self.quit()
+
+    def test_pdf_zoom_is_independent_per_book(self):
+        first = self.prepare_books()["pdf"]
+        other = self.root / "second.pdf"
+        pdf(other, "Second PDF", pages=12)
+        imported, = self.driver({"op": "import", "paths": [str(other)]})
+        second = imported[0]["id"]
+        self.driver({"op": "position", "id": first, "location": {"format": "pdf", "page": 1, "fraction": 0.0}},
+                    {"op": "workspace", "value": {"tabs": [first, second], "active": first}})
+        self.start("two-books")
+        self.wait_pdf_page(2)
+        self.wait_pdf_zoom(100)
+        self.move(630, 360)
+        self.wheel(-1, ctrl=True)
+        self.wait_pdf_zoom(105)
+        self.click(320, 23)
+        self.wait_pdf_page(1)
+        self.wait_pdf_zoom(100)
+        self.click(379, 63)
+        self.wait_pdf_zoom(125)
+        self.click(190, 23)
+        self.wait_pdf_page(2)
+        self.wait_pdf_zoom(105)
+        self.quit()
+
+        self.start("restored-zooms")
+        self.wait_pdf_page(2)
+        self.wait_pdf_zoom(105)
+        self.click(320, 23)
+        self.wait_pdf_page(1)
+        self.wait_pdf_zoom(125)
+        self.click(1060, 784)
+        self.click(1063, 378)
+        self.wait_pdf_zoom(150)
+        self.click(850, 318)
+        self.capture("fit-width")
+        self.click(190, 23)
+        self.wait_pdf_page(2)
+        self.wait_pdf_zoom(105)
+        self.quit()
+        books, = self.driver({"op": "books"})
+        views = {b["id"]: b["location"]["view"] for b in books if b["format"] == "pdf"}
+        self.assertEqual(views[second], {"mode": "fit_width"})
+        self.assertAlmostEqual(views[first]["value"], 1.05, places=6)
+
+    def test_ctrl_wheel_zooms_only_pdf_content(self):
+        ids = self.prepare_books()
+        self.driver({"op": "workspace", "value": {"tabs": [ids["pdf"], ids["epub"]], "active": ids["pdf"]}})
+        self.start("zoom")
+        self.wait_pdf_page(1)
+        self.key("Right")
+        self.wait_pdf_page(2)
+        self.click(112, 63)
+        self.move(80, 200)
+        self.wheel(-1, ctrl=True)
+        time.sleep(.25)
+        self.wait_pdf_zoom(100)
+        self.move(640, 400)
+        for steps, expected in ((-1, 105), (-1, 110), (1, 105)):
+            self.wheel(steps, ctrl=True)
+            self.wait_pdf_zoom(expected)
+            self.wait_pdf_page(2)
+        self.capture("zoomed")
+        self.click(379, 63)
+        self.wait_pdf_zoom(130)
+        self.click(292, 63)
+        self.wait_pdf_zoom(105)
+        self.click(320, 23)
+        self.wait_text("Some bold and italic text.")
+        self.move(640, 400)
+        before = self.reading_pixels()
+        self.wheel(ctrl=True)
+        time.sleep(.4)
+        self.assertTrue(before[64 * 360:] == self.reading_pixels()[:-64 * 360],
+                        "EPUB 中 Ctrl + 滚轮应保持普通滚动")
+        self.quit()
+        books, settings = self.driver({"op": "books"}, {"op": "settings"})
+        self.assertEqual(settings["pdf"], {"mode": "zoom", "value": 1.0})
+        self.assertEqual(settings["epub"]["size"], 20.0)
+        location = next(b["location"] for b in books if b["id"] == ids["pdf"])
+        self.assertEqual(location["view"]["mode"], "zoom")
+        self.assertAlmostEqual(location["view"]["value"], 1.05, places=6)
+        self.assertEqual(location["page"], 1)
+        self.assertAlmostEqual(location["fraction"], 0., delta=.01)
 
     def test_reading_wheel_moves_through_intermediate_positions(self):
         ids = self.prepare_books()
@@ -233,24 +386,20 @@ class Desktop(WaylandDesktop):
         (config / "settings.ini").write_text("[Settings]\ngtk-enable-animations=true\n")
         self.start("wheel")
 
-        def body():
-            return self.run_command("magick", "png:-", "-depth", "8", "gray:-",
-                                    input=self.image("360x210+250+100")).stdout
-
         for tab, text in ((190, "Reader page 1 selectable text"), (320, "Some bold and italic text.")):
             with self.subTest(book=text):
                 self.click(tab, 21)
                 self.wait_text(text)
                 self.move(760, 400)
                 time.sleep(.2)
-                start = body()
-                self.send_input("wheel")
+                start = self.reading_pixels()
+                self.wheel()
                 deadline = time.monotonic() + .5
-                middle = body()
+                middle = self.reading_pixels()
                 while middle == start and time.monotonic() < deadline:
-                    middle = body()
+                    middle = self.reading_pixels()
                 time.sleep(.3)
-                end = body()
+                end = self.reading_pixels()
                 self.capture(f"wheel-tab-{tab}")
                 self.assertTrue(start != end and middle not in (start, end), "滚动一格时正文未经过中间位置")
                 self.assertTrue(start[64 * 360:] == end[:-64 * 360], "滚轮一格应将正文上移 64 像素")
@@ -273,7 +422,7 @@ class Desktop(WaylandDesktop):
 
         self.assertEqual(cursor_at(178), 9)
         self.move(340, 400)
-        self.send_input("wheel")
+        self.wheel()
         time.sleep(.5)
         for area, y in (("toolbar", 60), ("tabs", 20)):
             with self.subTest(area=area):
@@ -315,6 +464,59 @@ class Desktop(WaylandDesktop):
             self.click(540, 300)
         self.quit()
 
+    def test_epub_typography_is_independent_per_book(self):
+        first = self.prepare_books()["epub"]
+        other = self.root / "second.epub"
+        epub(other, "Second EPUB")
+        imported, defaults = self.driver({"op": "import", "paths": [str(other)]}, {"op": "settings"})
+        second = imported[0]["id"]
+        position = {"format": "epub", "href": "/OPS/one.xhtml", "anchor": "p30"}
+        self.driver({"op": "position", "id": first, "location": position},
+                    {"op": "workspace", "value": {"tabs": [first, second], "active": first}})
+
+        def check_size(size):
+            self.wait_text(f"{size}pt", crop="51x22+1044+773", psm=7)
+
+        self.start("two-epubs")
+        self.wait_text("Paragraph 30.")
+        check_size(20)
+        self.click(1060, 784)
+        for y in (366, 422, 478, 534):
+            self.click(1063, y)
+        self.click(1063, 310)
+        self.key("Down", "Return")
+        check_size(22)
+        self.capture("first-settings")
+        self.click(320, 23)
+        self.wait_text("Some bold and italic text.")
+        check_size(20)
+        self.click(1060, 784)
+        self.click(823, 366)
+        check_size(18)
+        self.click(190, 23)
+        check_size(22)
+        self.quit()
+        books, settings = self.driver({"op": "books"}, {"op": "settings"})
+        self.assertEqual(settings["epub"], defaults["epub"])
+        locations = {b["id"]: b["location"] for b in books if b["format"] == "epub"}
+        style = locations[first]["view"]
+        self.assertNotEqual(style["font"], defaults["epub"]["font"])
+        self.assertEqual(style["size"], 22)
+        self.assertAlmostEqual(style["line_height"], 1.8, places=6)
+        self.assertEqual(style["paragraph_gap"], 1.25)
+        self.assertEqual(style["width"], 800)
+        self.assertEqual(locations[first], dict(position, view=style))
+        self.assertEqual(locations[second]["view"], dict(defaults["epub"], size=18))
+
+        self.start("restored-epubs")
+        check_size(22)
+        self.wait_text("Paragraph 30.", crop="1100x140+0+86", psm=11)
+        self.capture("restored-first")
+        self.click(320, 23)
+        self.wait_text("Some bold and italic text.")
+        check_size(18)
+        self.quit()
+
     def test_epub_anchor_reflow_and_copy(self):
         ids = self.prepare_books()
         received = self.translation_server()
@@ -347,9 +549,10 @@ class Desktop(WaylandDesktop):
         self.wait_text("Paragraph 30.")
         self.quit()
         books, settings = self.driver({"op": "books"}, {"op": "settings"})
-        self.assertEqual(settings["epub"]["size"], 22.0)
+        self.assertEqual(settings["epub"]["size"], 20.0)
         location = next(book["location"] for book in books if book["id"] == ids["epub"])
-        self.assertEqual(location, {"format": "epub", "href": "/OPS/one.xhtml", "anchor": "p30"})
+        self.assertEqual(location, {"format": "epub", "href": "/OPS/one.xhtml", "anchor": "p30",
+                                    "view": dict(settings["epub"], size=22)})
         self.start("restored-epub")
         self.wait_text("Paragraph 30.")
         self.capture("restored-epub")

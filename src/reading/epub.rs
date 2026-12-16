@@ -12,7 +12,6 @@ use nsh_core::{
     element::{ImageSrc, ScrollEvent, TextSelectionEvent},
     prelude::*,
 };
-use reader_core::Location;
 use reader_runtime::epub::EpubBook;
 use std::{
     cell::{Cell, RefCell},
@@ -78,19 +77,7 @@ impl Pane {
     }
 
     fn record(&self, index: usize) {
-        let chapter = &self.book().chapters[self.chapter];
-        let anchor = chapter
-            .blocks
-            .get(index)
-            .map_or_else(String::new, |block| block.anchor.clone());
-        self.reader.record(
-            self.chapter,
-            index,
-            Location::Epub {
-                href: chapter.href.clone(),
-                anchor,
-            },
-        );
+        self.reader.record_epub(self.book(), self.chapter, index);
     }
 
     fn navigate(&self, href: &str) {
@@ -129,11 +116,9 @@ impl Pane {
 pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
     let navigation = reader.navigation;
     let chapter = computed(move || navigation.get().1);
-    let settings = reader.app.upgrade().unwrap().settings;
-    let typography = computed(move || settings.with(|s| s.epub.clone()));
     dynamic(move || {
         let index = chapter.get();
-        let style = typography.get();
+        let style = reader.epub_style.get();
         let Document::Epub(epub) = book.as_ref() else {
             unreachable!()
         };

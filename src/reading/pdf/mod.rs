@@ -15,7 +15,7 @@ use nsh_core::{
     element::{ScrollEvent, open_url},
     prelude::*,
 };
-use reader_core::{Location, PdfSettings};
+use reader_core::PdfSettings;
 use std::{
     cell::{Cell, RefCell},
     path::Path,
@@ -197,8 +197,7 @@ impl Pane {
         self.refresh();
         if self.pending.get().is_none() {
             let (page, fraction) = self.location();
-            self.reading
-                .record(page, 0, Location::Pdf { page, fraction });
+            self.reading.record_pdf(page, fraction);
         }
     }
 
@@ -336,10 +335,7 @@ pub fn pane(reader: Rc<Reading>, book: Arc<BookDocument>) -> impl IntoElement {
         unreachable!()
     };
     let (_, page, _) = reader.navigation.get_untracked();
-    let fraction = match reader.initial {
-        Some(Location::Pdf { fraction, .. }) => fraction,
-        _ => 0.,
-    };
+    let fraction = reader.pdf_fraction.get();
     let pages = raster::Pages::new(pdf.document.clone());
     let error = pages.error;
     let pane = Rc::new(Pane {
@@ -357,8 +353,7 @@ pub fn pane(reader: Rc<Reading>, book: Arc<BookDocument>) -> impl IntoElement {
         gesture: Cell::new(0),
         dragging: Cell::new(false),
     });
-    let settings = reader.app.upgrade().unwrap().settings;
-    let mode = computed(move || settings.with(|s| s.pdf));
+    let mode = reader.pdf_mode;
     effect({
         let pane = pane.clone();
         move || {
@@ -463,10 +458,33 @@ pub fn pane(reader: Rc<Reading>, book: Arc<BookDocument>) -> impl IntoElement {
             move |e: &ScrollEvent| p.scrolled(e)
         });
     let viewport = element_ref();
+    let wheel_remainder = stored(0_f32);
     view()
         .flex_1()
         .min_h(px(0.))
         .bg(color::muted)
+        .on_wheel(move |event: &WheelEvent| {
+            if !event.modifiers.ctrl {
+                return;
+            }
+            #[cfg(target_os = "windows")]
+            let notches = event.delta.points(px(16.)).y.0 / nsh_core::input::ZOOM_NOTCH.0;
+            #[cfg(not(target_os = "windows"))]
+            let notches = match event.delta {
+                WheelDelta::Lines(lines) => lines.y,
+                WheelDelta::Points(_) => return,
+            };
+            let delta = wheel_remainder.get() - notches;
+            wheel_remainder.replace(delta.fract());
+            let steps = delta.trunc() as i32;
+            if steps != 0 {
+                reader.adjust_pdf_zoom(steps * 5);
+            }
+        })
+        // NSH routes Ctrl+wheel to pinch listeners before native scrolling.
+        .on_pinch_end(move |_: &GestureEvent| {
+            wheel_remainder.replace(0.);
+        })
         .child(
             scroll()
                 .horizontal()

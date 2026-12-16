@@ -121,6 +121,9 @@ class WaylandDesktop(unittest.TestCase):
     def move(self, x, y):
         self.send_input(f"move {x} {y} {self.width} {self.height}")
 
+    def wheel(self, steps=1, *, ctrl=False):
+        self.send_input(f"wheel {steps} {4 if ctrl else 0}")
+
     def click(self, x, y, *, right=False):
         self.move(x, y)
         button = 273 if right else 272

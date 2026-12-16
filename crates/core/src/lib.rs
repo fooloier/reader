@@ -29,14 +29,31 @@ impl Format {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "format", rename_all = "snake_case")]
 pub enum Location {
-    Pdf { page: usize, fraction: f32 },
-    Epub { href: String, anchor: String },
+    Pdf {
+        page: usize,
+        fraction: f32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<PdfSettings>,
+    },
+    Epub {
+        href: String,
+        anchor: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view: Option<EpubSettings>,
+    },
 }
 
 impl Location {
     pub fn matches(&self, format: Format) -> bool {
-        matches!((self, format), (Self::Pdf { fraction, .. }, Format::Pdf) if fraction.is_finite() && (0.0..=1.0).contains(fraction))
-            || matches!((self, format), (Self::Epub { .. }, Format::Epub))
+        match (self, format) {
+            (Self::Pdf { fraction, view, .. }, Format::Pdf) => {
+                (0.0..=1.0).contains(fraction) && view.is_none_or(PdfSettings::is_valid)
+            }
+            (Self::Epub { view, .. }, Format::Epub) => {
+                view.as_ref().is_none_or(EpubSettings::is_valid)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -183,16 +200,37 @@ mod tests {
         assert!(
             !Location::Pdf {
                 page: 2,
-                fraction: f32::NAN
+                fraction: f32::NAN,
+                view: None,
+            }
+            .matches(Format::Pdf)
+        );
+        assert!(
+            !Location::Pdf {
+                page: 2,
+                fraction: 0.5,
+                view: Some(PdfSettings::Zoom(5.)),
             }
             .matches(Format::Pdf)
         );
         assert!(
             !Location::Epub {
                 href: "a".into(),
-                anchor: "b".into()
+                anchor: "b".into(),
+                view: None,
             }
             .matches(Format::Pdf)
+        );
+        assert!(
+            !Location::Epub {
+                href: "a".into(),
+                anchor: "b".into(),
+                view: Some(EpubSettings {
+                    size: 0.,
+                    ..Default::default()
+                }),
+            }
+            .matches(Format::Epub)
         );
         assert!(Settings::default().is_valid());
         assert!(!PdfSettings::Zoom(0.).is_valid());

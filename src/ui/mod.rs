@@ -1,3 +1,6 @@
+mod bookmarks;
+
+pub use bookmarks::bookmark_list;
 use ely_nsh_base::{
     BadgeVariant, ButtonVariant, IconButtonVariant, IconGlyph, IconVariant, Size as ElySize,
     motion::{animate, duration, state_transition},

@@ -52,13 +52,16 @@ fn main() -> anyhow::Result<()> {
         let line = line?;
         let time = start.elapsed().as_millis() as u32;
         match line.split_whitespace().collect::<Vec<_>>().as_slice() {
-            ["move", x, y, width, height] => pointer.motion_absolute(
-                time,
-                x.parse()?,
-                y.parse()?,
-                width.parse()?,
-                height.parse()?,
-            ),
+            ["move", x, y, width, height] => {
+                pointer.motion_absolute(
+                    time,
+                    x.parse()?,
+                    y.parse()?,
+                    width.parse()?,
+                    height.parse()?,
+                );
+                pointer.frame();
+            }
             [action @ ("press" | "release"), button] => {
                 let state = if *action == "press" {
                     ButtonState::Pressed
@@ -66,10 +69,15 @@ fn main() -> anyhow::Result<()> {
                     ButtonState::Released
                 };
                 pointer.button(time, button.parse()?, state);
+                pointer.frame();
             }
-            ["wheel"] => {
+            ["wheel", steps, modifiers] => {
+                let steps: i32 = steps.parse()?;
+                keyboard.modifiers(modifiers.parse()?, 0, 0, 0);
                 pointer.axis_source(AxisSource::Wheel);
-                pointer.axis_discrete(time, Axis::VerticalScroll, 15., 1);
+                pointer.axis_discrete(time, Axis::VerticalScroll, 15. * f64::from(steps), steps);
+                pointer.frame();
+                keyboard.modifiers(0, 0, 0, 0);
             }
             ["key", code, modifiers] => {
                 let code = code.parse()?;
@@ -80,7 +88,6 @@ fn main() -> anyhow::Result<()> {
             }
             _ => anyhow::bail!("未知输入操作 {line}"),
         }
-        pointer.frame();
         connection.roundtrip()?;
         println!("ok");
     }
