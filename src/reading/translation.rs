@@ -173,11 +173,7 @@ impl Translation {
                         .absolute()
                         .left(px(x))
                         .top(px(y))
-                        .child(ui::accent_button(
-                            "translate-selection",
-                            "翻译",
-                            move || translator.translate(),
-                        ))
+                        .child(ui::translate_button(move || translator.translate()))
                         .into_element(),
                 );
             }

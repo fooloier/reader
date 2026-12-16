@@ -584,6 +584,7 @@ fn content(app: Rc<State>) -> impl IntoElement {
                                                 .child(ui::tab_close_button(
                                                     &format!("close-{}", id.0),
                                                     close_title,
+                                                    is_active,
                                                     move || app.close(id),
                                                 ))
                                         })
@@ -924,7 +925,7 @@ fn status_bar(app: Rc<State>) -> impl IntoElement {
                 return SharedString::from("正在导入书籍…");
             }
             match active.get() {
-                None => SharedString::from("书库就绪"),
+                None => SharedString::default(),
                 Some(id) => books
                     .with(|list| {
                         list.iter()
@@ -935,7 +936,7 @@ fn status_bar(app: Rc<State>) -> impl IntoElement {
             }
         })
         .items(move || match active.get() {
-            None => vec!["藏书".into(), "视图".into(), "外观".into()],
+            None => vec!["藏书".into(), "视图".into()],
             Some(id) => {
                 let is_pdf = books.with(|list| {
                     list.iter()
@@ -950,54 +951,41 @@ fn status_bar(app: Rc<State>) -> impl IntoElement {
                     } else {
                         "字号".into()
                     },
-                    "外观".into(),
                 ]
             }
         })
-        .values(move || {
-            let appearance = match settings.with(|s| s.appearance) {
-                Appearance::Light => SharedString::from("浅色"),
-                Appearance::Dark => SharedString::from("深色"),
-            };
-            match active.get() {
-                None => {
-                    let count = books.with(Vec::len);
-                    let layout = match settings.with(|s| s.shelf) {
-                        reader_core::ShelfLayout::Cards => SharedString::from("卡片"),
-                        reader_core::ShelfLayout::List => SharedString::from("列表"),
-                    };
-                    vec![
-                        SharedString::from(format!("{count} 本")),
-                        layout,
-                        appearance,
-                    ]
-                }
-                Some(id) => {
-                    let format = books.with(|list| {
-                        list.iter()
-                            .find(|book| book.id == id)
-                            .map(|book| book.format)
-                    });
-                    let format_label = match format {
-                        Some(Format::Pdf) => SharedString::from("PDF"),
-                        Some(Format::Epub) => SharedString::from("EPUB"),
-                        None => SharedString::from("--"),
-                    };
-                    let progress = reading
+        .values(move || match active.get() {
+            None => {
+                let count = books.with(Vec::len);
+                let layout = match settings.with(|s| s.shelf) {
+                    reader_core::ShelfLayout::Cards => SharedString::from("卡片"),
+                    reader_core::ShelfLayout::List => SharedString::from("列表"),
+                };
+                vec![SharedString::from(format!("{count} 本")), layout]
+            }
+            Some(id) => {
+                let format = books.with(|list| {
+                    list.iter()
+                        .find(|book| book.id == id)
+                        .map(|book| book.format)
+                });
+                let format_label = match format {
+                    Some(Format::Pdf) => SharedString::from("PDF"),
+                    Some(Format::Epub) => SharedString::from("EPUB"),
+                    None => SharedString::from("--"),
+                };
+                let progress = reading
+                    .get()
+                    .map(|r| r.progress_text())
+                    .unwrap_or_else(|| SharedString::from("--"));
+                let metric = match format {
+                    Some(Format::Pdf) => reading
                         .get()
-                        .map(|r| r.progress_text())
-                        .unwrap_or_else(|| SharedString::from("--"));
-                    let metric = match format {
-                        Some(Format::Pdf) => reading
-                            .get()
-                            .map(|r| {
-                                SharedString::from(format!("{}%", ui::zoom_percent(r.zoom.get())))
-                            })
-                            .unwrap_or_else(|| SharedString::from("--")),
-                        _ => SharedString::from(format!("{:.0}pt", settings.with(|s| s.epub.size))),
-                    };
-                    vec![format_label, progress, metric, appearance]
-                }
+                        .map(|r| SharedString::from(format!("{}%", ui::zoom_percent(r.zoom.get()))))
+                        .unwrap_or_else(|| SharedString::from("--")),
+                    _ => SharedString::from(format!("{:.0}pt", settings.with(|s| s.epub.size))),
+                };
+                vec![format_label, progress, metric]
             }
         })
         .on_select(move |index: &u32| match (active.get_untracked(), *index) {
@@ -1007,10 +995,8 @@ fn status_bar(app: Rc<State>) -> impl IntoElement {
                     reader_core::ShelfLayout::List => reader_core::ShelfLayout::Cards,
                 };
             }),
-            (None, 2) => settings::toggle_theme(&app),
             (Some(_), 1) => app.toggle_panel(Panel::Contents),
             (Some(_), 2) => app.toggle_panel(Panel::Settings),
-            (Some(_), 3) => settings::toggle_theme(&app),
             _ => {}
         })
 }

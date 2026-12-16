@@ -1,3 +1,4 @@
+import json
 import tomllib
 import unittest
 
@@ -10,3 +11,7 @@ class ToolchainTests(unittest.TestCase):
         core = next(package for package in packages if package["name"] == "nsh-core")
         tools = tomllib.loads((ROOT / "mise.toml").read_text())["tools"]
         self.assertEqual(tools["github:longbridge/nsh"], core["version"])
+
+    def test_nsh_initial_window_matches_desktop_viewport(self):
+        manifest = json.loads((ROOT / "nsh.json").read_text())
+        self.assertEqual(manifest.get("window", {}).get("defaultSize"), {"width": 1100, "height": 800})

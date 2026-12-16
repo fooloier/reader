@@ -9,8 +9,15 @@ use nsh_core::prelude::*;
 
 #[native_module("reader/native")]
 fn native(registry: &mut Registry) {
+    #[cfg(target_os = "linux")]
+    configure_wayland();
     registry.register::<ReaderApp>();
     registry.assets(ely_nsh_base::assets());
+}
+
+#[cfg(target_os = "linux")]
+pub fn configure_wayland() {
+    nsh_platform_linux::gtk4::gdk::set_allowed_backends("wayland");
 }
 
 #[nsh_core::element::native_components(linux)]

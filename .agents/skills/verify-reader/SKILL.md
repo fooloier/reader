@@ -17,7 +17,7 @@ python3 .agents/skills/verify-reader/scripts/verify.py ui -k epub_anchor --scree
 
 支持 `unit`、`integration` 和 `ui`。`--list` 只列出用例，不构建或运行。`-k` 匹配完整用例名中的片段，重复指定时匹配任意一个即可。没有匹配项会报错。省略 `-k` 跑所选层的全部用例。
 
-脚本按用例需要增量构建驱动程序和 Reader。只改测试脚本、重复验证同一构建时，可加 `--skip-build`。Rust 源码、依赖、工具链或构建选项变动后让脚本重新构建。仅排查构建环境时使用 `python3 .agents/skills/verify-reader/scripts/verify.py doctor`，它只检查文件和 Cargo 元数据。
+脚本按用例需要增量构建 Reader、书库驱动和 Wayland 输入工具。只改测试脚本、重复验证同一构建时，可加 `--skip-build`。Rust 源码、依赖、工具链或构建选项变动后让脚本重新构建。用 `python3 .agents/skills/verify-reader/scripts/verify.py doctor` 检查桌面工具、英文识别数据、Cargo 元数据和已有构建产物。它不构建，也不检查产物是否最新。
 
 专项验证默认省去额外截图。需要检查外观时加 `--screenshots`，整层运行可用 `--no-screenshots` 关闭额外截图。断言用图和原有失败诊断不受开关影响。
 
@@ -30,7 +30,7 @@ python3 .agents/skills/verify-reader/scripts/verify.py ui
 
 完整回归见[测试入口](../../../tests/README.md)。同一构建已经覆盖的用例无需再跑一次。
 
-UI 模式在 Linux 上启动生产 `reader`，使用隔离 Xvfb 显示和临时书库。需要 GTK 4.14 及以上、Xvfb、xdotool、xclip、ImageMagick、Tesseract 英文数据及中文字体。测试用窗口输入操作正文、工具栏和系统选择器。翻译用例将请求送到本地夹具服务。环境不支持 Linux X11 时，改为运行当前平台的桌面二进制，并报告实际操作和覆盖范围。
+UI 模式需要[测试入口](../../../tests/README.md)列出的 Linux 依赖。每个用例在独立的无头 Sway 会话中启动启用 `test-support` 的 Reader，确认窗口使用原生 Wayland。通过虚拟键盘和指针操作正文、工具栏和系统选择器，用 grim 截图。翻译用例使用本地夹具服务。其他平台可启动桌面应用手动核对，并说明实际覆盖范围。
 
 Integration 通过 `reader-driver` 检查真实书库和源文件。需要验证重启恢复时，先从窗口关闭或退出，再通过独立进程检查磁盘，并重新打开窗口核对显示位置。
 

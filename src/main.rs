@@ -9,7 +9,10 @@ use nsh_platform_windows as platform;
 
 fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
-    platform::set_components(reader::configure_text_rendering);
+    {
+        reader::configure_wayland();
+        platform::set_components(reader::configure_text_rendering);
+    }
     let options = platform::AppOptions {
         title: "Reader 阅读器".into(),
         app_id: "dev.reader.Reader".into(),

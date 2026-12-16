@@ -99,6 +99,22 @@ pub fn accent_button(
         .on_press(on_press)
 }
 
+pub fn translate_button(on_press: impl Fn() + 'static) -> ely_nsh_base::ButtonElement {
+    ely_nsh_base::button()
+        .test_id("translate-selection")
+        .label("翻译")
+        .variant(ButtonVariant::Primary)
+        .size(ElySize::Small)
+        .border_color(color::accent_foreground)
+        .hover(|s| {
+            s.bg(color::accent)
+                .border_color(color::accent)
+                .text_color(color::accent_foreground)
+        })
+        .active(|s| s.border_color(color::accent_foreground))
+        .on_press(on_press)
+}
+
 pub fn outline_button(
     id: &str,
     title: impl Into<SharedString>,
@@ -278,7 +294,7 @@ pub fn brand_mark() -> View {
             text("READER")
                 .font_family(font::DOT)
                 .font_weight(FontWeight(900))
-                .text_size(px(13.))
+                .text_size(px(14.))
                 .line_height(px(16.))
                 .text_color(color::foreground),
         )
@@ -362,7 +378,6 @@ pub fn folder_tab_button(
         .focus_visible(|s| s.outline(stroke::FOCUS).outline_color(color::ring))
         .child(
             title_text(title)
-                .text_size(px(13.))
                 .text_color(move || {
                     if selected() {
                         color::foreground()
@@ -377,6 +392,7 @@ pub fn folder_tab_button(
 pub fn tab_close_button(
     id: &str,
     title: impl Into<SharedString>,
+    selected: impl Fn() -> bool + 'static,
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
     let title = title.into();
@@ -397,7 +413,7 @@ pub fn tab_close_button(
                 .border(stroke::FOCUS)
                 .border_color(color::ring)
         })
-        .opacity(0.)
+        .opacity(move || f32::from(selected()))
         .group_hover(|s| s.opacity(1.))
         .tooltip(tooltip_bubble(title))
         .child(

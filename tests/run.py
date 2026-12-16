@@ -53,11 +53,17 @@ def main():
         for case in suite:
             print(case.id())
         return 0
+    if "ui" in selected_layers:
+        from ui.wayland import check_environment
+        try:
+            check_environment()
+        except RuntimeError as error:
+            parser.error(str(error))
     needs_driver = "ui" in selected_layers or any(isinstance(case, RuntimeCase) for case in suite)
     if needs_driver and not args.skip_build:
         targets = ["-p", "reader-runtime", "--bin", "reader-driver"]
         if "ui" in selected_layers:
-            targets.extend(["-p", "reader", "--bin", "reader"])
+            targets.extend(["-p", "reader", "--bin", "reader", "--example", "reader-input"])
         result = subprocess.run(
             ["cargo", "build", "--locked", *targets, "--features", "test-support"],
             cwd=ROOT,

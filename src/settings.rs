@@ -110,8 +110,6 @@ fn body(app: Rc<State>) -> impl IntoElement {
                         ely_nsh_base::switch()
                             .test_id("settings-theme")
                             .label("深色模式")
-                            .on("深色")
-                            .off("浅色")
                             .checked(move || settings.with(|s| s.appearance == Appearance::Dark))
                             .on_change({
                                 let app = app.clone();

@@ -11,11 +11,18 @@ ROOT = pathlib.Path(__file__).resolve().parents[4]
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ''
     if mode == 'doctor' and len(sys.argv) == 2:
-        for path in ('Cargo.lock', 'tests/ui/test_production.py', 'target/debug/reader', 'target/debug/reader-driver'):
+        sys.path.insert(0, str(ROOT / 'tests'))
+        from ui.wayland import check_environment
+        try:
+            check_environment()
+        except RuntimeError as error:
+            raise SystemExit(str(error)) from error
+        for path in ('Cargo.lock', 'tests/ui/test_production.py', 'target/debug/reader',
+                     'target/debug/reader-driver', 'target/debug/examples/reader-input'):
             if not (ROOT / path).is_file():
                 raise SystemExit(f'缺少 {path}，请检查仓库或先运行 verify.py ui')
         subprocess.run(['cargo', 'metadata', '--locked', '--offline', '--no-deps', '--format-version=1'], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
-        print('源码与本地构建产物可用，未检查二进制是否包含最新改动。')
+        print('Wayland 测试工具、源码与本地构建产物可用，未检查二进制是否包含最新改动。')
         return
     if mode not in ('unit', 'ui', 'integration'):
         raise SystemExit('用法：verify.py doctor 或 verify.py unit|integration|ui [-k 名称] [--list] [--skip-build] [--[no-]screenshots]')
@@ -31,7 +38,8 @@ def main():
         (evidence / 'command.txt').write_text(shlex.join(command) + '\n')
         (evidence / 'revision.txt').write_bytes(subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT))
         if mode == 'ui':
-            (evidence / 'desktop-test.py').write_bytes((ROOT / 'tests/ui/test_production.py').read_bytes())
+            for source in ('test_production.py', 'wayland.py', 'input.rs'):
+                (evidence / source).write_bytes((ROOT / 'tests/ui' / source).read_bytes())
         started = datetime.datetime.now().timestamp()
         try:
             with (evidence / 'transcript.log').open('w') as log:

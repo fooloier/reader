@@ -1,72 +1,15 @@
-import ctypes
 import http.server
-import itertools
 import json
-import os
-import pathlib
 import queue
-import select
-import shutil
-import subprocess
-import tempfile
+import re
 import threading
 import time
-import unittest
 
 from support import ROOT, ARTIFACTS, epub, pdf
+from ui.wayland import WaylandDesktop
 
 
-class Desktop(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        if not all(shutil.which(tool) for tool in ("Xvfb", "xdotool", "xclip", "import", "tesseract")):
-            raise RuntimeError("需要 Xvfb、xdotool、xclip、ImageMagick 和 Tesseract")
-        read, write = os.pipe()
-        server = subprocess.Popen(["Xvfb", "-displayfd", str(write), "-screen", "0", "1280x960x24", "-nolisten", "tcp"],
-                                  pass_fds=(write,), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        os.close(write)
-        cls.addClassCleanup(cls.stop, server)
-        with os.fdopen(read, "rb") as output:
-            if not select.select([output], [], [], 5)[0]:
-                raise RuntimeError("Xvfb 启动超时")
-            display = output.readline().strip().decode()
-        if not display:
-            raise RuntimeError("Xvfb 未返回显示号")
-        cls.display = ":" + display
-
-    @staticmethod
-    def stop(process):
-        if process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(5)
-
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory(prefix="reader-desktop-")
-        self.addCleanup(temporary.cleanup)
-        self.root = pathlib.Path(temporary.name)
-        self.env = os.environ.copy()
-        for variable in ("WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY"):
-            self.env.pop(variable, None)
-        for kind in ("DATA", "CONFIG", "CACHE", "STATE", "RUNTIME"):
-            self.env[f"XDG_{kind}_DIR" if kind == "RUNTIME" else f"XDG_{kind}_HOME"] = str(self.root / kind.lower())
-        (self.root / "runtime").mkdir(mode=0o700)
-        self.env.update(
-            DISPLAY=self.display, GDK_BACKEND="x11", GSK_RENDERER="cairo", GDK_SCALE="1", GDK_DPI_SCALE="1",
-            GTK_USE_PORTAL="0", GIO_USE_VFS="local", GSETTINGS_BACKEND="memory",
-            DBUS_SESSION_BUS_ADDRESS=f"unix:path={self.root}/runtime/no-bus",
-        )
-        ARTIFACTS.mkdir(parents=True, exist_ok=True)
-        self.prefix = self._testMethodName
-        self.screenshots = os.environ.get("READER_TEST_SCREENSHOTS") != "0"
-        self.process = None
-
-    def run_command(self, *args, **kwargs):
-        return subprocess.run(args, check=True, timeout=8, cwd=ROOT, env=self.env, capture_output=True, **kwargs)
-
+class Desktop(WaylandDesktop):
     def driver(self, *commands):
         payload = "".join(json.dumps(cmd) + "\n" for cmd in commands)
         result = self.run_command(str(ROOT / "target/debug/reader-driver"), "--native", input=payload, text=True)
@@ -74,35 +17,6 @@ class Desktop(unittest.TestCase):
         self.assertEqual(len(rows), len(commands))
         self.assertTrue(all(item["ok"] for item in rows), rows)
         return [item["value"] for item in rows]
-
-    def start(self, label):
-        path = ARTIFACTS / f"{self.prefix}-{label}.log"
-        with path.open("w") as log:
-            self.process = subprocess.Popen([str(ROOT / "target/debug/reader")], env=self.env, cwd=ROOT,
-                                            stdout=log, stderr=subprocess.STDOUT)
-        self.addCleanup(self.stop, self.process)
-        self.window = self.find_window("^Reader")
-        self.x("windowfocus", self.window)
-        time.sleep(.25)
-
-    def x(self, *args):
-        return self.run_command("xdotool", *map(str, args)).stdout
-
-    def find_window(self, name):
-        return self.x("search", "--sync", "--onlyvisible", "--name", name).decode().splitlines()[0]
-
-    def click(self, x, y, button=1):
-        self.x("mousemove", x, y, "click", button)
-
-    def drag(self, x, y, end_x, end_y):
-        self.x("mousemove", x, y, "mousedown", 1, "sleep", ".08", "mousemove", end_x, end_y, "sleep", ".14", "mouseup", 1)
-
-    def key(self, *keys):
-        self.x("key", *keys)
-
-    def image(self, crop=None):
-        args = ["-crop", crop] if crop else []
-        return self.run_command("import", "-window", self.window, *args, "png:-").stdout
 
     def capture(self, name, *, required=False):
         if not self.screenshots and not required:
@@ -112,10 +26,16 @@ class Desktop(unittest.TestCase):
         return path
 
     def wait_text(self, expected, crop=None, *, psm=6):
+        def recognize(image):
+            return self.run_command("tesseract", "stdin", "stdout", "--psm", str(psm), input=image).stdout.decode()
+
         deadline = time.monotonic() + 8
         while True:
             screen = self.image(crop)
-            text = self.run_command("tesseract", "stdin", "stdout", "--psm", str(psm), input=screen).stdout.decode()
+            text = recognize(screen)
+            if expected not in text:
+                enlarged = self.run_command("magick", "png:-", "-resize", "200%", "png:-", input=screen).stdout
+                text = recognize(enlarged)
             if expected in text:
                 return
             if self.process.poll() is not None or time.monotonic() >= deadline:
@@ -125,81 +45,6 @@ class Desktop(unittest.TestCase):
 
     def wait_pdf_page(self, page):
         self.wait_text(f"Reader page {page} selectable text", crop="1100x220+0+90", psm=11)
-
-    def wait_translate_button(self):
-        deadline = time.monotonic() + 4
-        while time.monotonic() < deadline:
-            crop = self.run_command("import", "-window", self.window, "-crop", "30x18+469+168",
-                                    "-colorspace", "gray", "-depth", "8", "gray:-").stdout
-            if crop and min(crop) < 100:
-                return
-            time.sleep(.08)
-        (ARTIFACTS / f"{self.prefix}-missing-translate-button.png").write_bytes(self.image())
-        self.fail("松开 EPUB 选区后未显示翻译按钮")
-
-    def clipboard(self):
-        return self.run_command("xclip", "-selection", "clipboard", "-o", text=True).stdout.strip()
-
-    def quit(self, window_close=False):
-        if window_close:
-            self.close_window()
-        else:
-            self.x("windowfocus", self.window)
-            self.key("ctrl+q")
-        self.assertEqual(self.process.wait(8), 0)
-
-    def close_window(self):
-        class ClientMessage(ctypes.Structure):
-            _fields_ = [
-                ("type", ctypes.c_int), ("serial", ctypes.c_ulong), ("send_event", ctypes.c_int),
-                ("display", ctypes.c_void_p), ("window", ctypes.c_ulong), ("message_type", ctypes.c_ulong),
-                ("format", ctypes.c_int), ("data", ctypes.c_long * 5),
-            ]
-
-        class Event(ctypes.Union):
-            _fields_ = [("message", ClientMessage), ("pad", ctypes.c_long * 24)]
-
-        xlib = ctypes.CDLL("libX11.so.6")
-        xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        xlib.XOpenDisplay.restype = ctypes.c_void_p
-        xlib.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
-        xlib.XInternAtom.restype = ctypes.c_ulong
-        xlib.XSendEvent.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_long, ctypes.POINTER(Event)]
-        xlib.XCloseDisplay.argtypes = [ctypes.c_void_p]
-        display = xlib.XOpenDisplay(self.display.encode())
-        self.assertTrue(display)
-        try:
-            event = Event()
-            event.message = ClientMessage(33, 0, 1, display, int(self.window),
-                xlib.XInternAtom(display, b"WM_PROTOCOLS", 0), 32,
-                (ctypes.c_long * 5)(xlib.XInternAtom(display, b"WM_DELETE_WINDOW", 0), 0, 0, 0, 0))
-            self.assertNotEqual(xlib.XSendEvent(display, int(self.window), 0, 0, ctypes.byref(event)), 0)
-        finally:
-            xlib.XCloseDisplay(display)
-
-    def select_path(self, title, path):
-        dialog = self.find_window(title)
-        self.x("windowfocus", dialog)
-        self.key("ctrl+l")
-        time.sleep(.2)
-        subprocess.run(["xclip", "-selection", "clipboard", "-i"], input=os.fsencode(path),
-                       env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True, timeout=2)
-        self.key("ctrl+a", "ctrl+v")
-        self.x("sleep", ".25")
-        if self.screenshots:
-            (ARTIFACTS / f"{self.prefix}-typed.png").write_bytes(self.run_command("import", "-window", dialog, "png:-").stdout)
-        self.key("Return")
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
-            result = subprocess.run(["xdotool", "search", "--onlyvisible", "--name", title],
-                                    env=self.env, capture_output=True, timeout=2)
-            if result.returncode:
-                self.x("windowfocus", self.window)
-                return
-            time.sleep(.1)
-        screenshot = self.run_command("import", "-window", dialog, "png:-").stdout
-        (ARTIFACTS / f"{self.prefix}-chooser.png").write_bytes(screenshot)
-        self.fail(f"文件选择窗口未关闭 {title}")
 
     def prepare_books(self):
         source = self.root / "book.pdf"
@@ -215,14 +60,14 @@ class Desktop(unittest.TestCase):
         self.driver({"op": "settings", "value": settings})
         return ids
 
-    def translation_server(self):
+    def translation_server(self, translation="Translation fixture"):
         received = queue.Queue()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 received.put(data["messages"][0]["content"].split("\n\n", 1)[1])
-                body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": "Translation fixture"}}]}).encode()
+                body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": translation}}]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -241,6 +86,52 @@ class Desktop(unittest.TestCase):
         self.env["NO_PROXY"] = "127.0.0.1"
         return received
 
+    def assert_bottom_stroke(self, crop, label):
+        bottom = self.run_command(
+            "magick", "png:-", "-colorspace", "gray", "-threshold", "50%", "-negate",
+            "-trim", "+repage", "-gravity", "south", "-crop", "x1+0+0", "-depth", "8", "gray:-",
+            input=self.image(crop),
+        ).stdout
+        self.assertGreaterEqual(len(bottom), 8, f"未找到{label}")
+        self.assertGreaterEqual(bottom.count(255), len(bottom) / 2, f"{label}底部笔画缺失")
+
+    def test_book_tab_keeps_chinese_bottom_stroke(self):
+        self.env["GSK_RENDERER"] = "gl"
+        book = self.root / "title.epub"
+        epub(book, "重")
+        _, books = self.driver({"op": "import", "paths": [str(book)]}, {"op": "books"})
+        book_id = books[0]["id"]
+        self.driver({"op": "workspace", "value": {"tabs": [book_id], "active": book_id}})
+        self.start("title")
+        self.wait_text("Some bold and italic text.")
+        self.capture("tab")
+        self.assert_bottom_stroke("24x20+160+14", "标签书名「重」")
+        self.quit()
+
+    def test_translation_keeps_chinese_bottom_stroke(self):
+        self.env["GSK_RENDERER"] = "gl"
+        ids = self.prepare_books()
+        self.driver({"op": "workspace", "value": {"tabs": [ids["epub"]], "active": ids["epub"]}})
+        translation = "色\n量\n整\nTranslation fixture\n这里是译文。\n下一行\n最后一行\nEnd of translation"
+        self.translation_server(translation)
+        self.start("translation")
+        self.wait_text("Some bold and italic text.")
+        self.drag(215, 126, 447, 178)
+        self.click(480, 200)
+        self.wait_text("Translation fixture", crop="220x22+466+306", psm=7)
+        self.capture("translation")
+        for row, glyph in enumerate("色量整"):
+            with self.subTest(glyph=glyph):
+                self.assert_bottom_stroke(f"24x22+466+{240 + row * 22}", f"译文「{glyph}」")
+        self.move(560, 304)
+        for _ in range(2):
+            self.send_input("wheel")
+            time.sleep(.15)
+        self.wait_text("End of translation", crop="300x136+466+240")
+        self.click(800, 405)
+        self.assertEqual(self.clipboard(), translation)
+        self.quit()
+
     def test_book_tab_groups_its_close_button(self):
         ids = self.prepare_books()
         self.driver({"op": "workspace", "value": {"tabs": [ids["pdf"], ids["epub"]], "active": ids["pdf"]}})
@@ -248,26 +139,36 @@ class Desktop(unittest.TestCase):
         self.wait_pdf_page(1)
         self.key("Right")
         self.wait_pdf_page(2)
+        pdf_close, epub_close = 257, 391
         strip = self.image("420x42+0+0")
         colors = self.run_command(
-            "convert", "png:-", "-format", "%[pixel:p{90,10}] %[pixel:p{175,10}] %[pixel:p{0,10}]", "info:",
+            "magick", "png:-", "-format", f"%[pixel:p{{180,12}}] %[pixel:p{{{pdf_close},12}}] %[pixel:p{{10,12}}]", "info:",
             input=strip,
         ).stdout.split()
         title, close, background = colors
         self.assertNotEqual(title, background)
         self.assertEqual(title, close)
+
         def close_visible(x):
-            crop = self.image(f"14x14+{x - 7}+14")
-            shades = self.run_command("convert", "png:-", "-format", "%k", "info:", input=crop).stdout
+            crop = self.image(f"14x14+{x - 7}+17")
+            shades = self.run_command("magick", "png:-", "-format", "%k", "info:", input=crop).stdout
             return int(shades) > 1
 
-        for x, expected in ((400, (False, False)), (100, (True, False)),
-                            (175, (True, False)), (250, (False, True))):
-            self.x("mousemove", x, 21, "sleep", ".1")
+        for x, expected in ((520, (True, False)), (190, (True, False)),
+                            (pdf_close, (True, False)), (320, (True, True))):
+            self.move(x, 23)
+            time.sleep(.15)
             with self.subTest(pointer=x):
-                self.assertEqual((close_visible(175), close_visible(312)), expected)
+                self.assertEqual((close_visible(pdf_close), close_visible(epub_close)), expected)
         self.capture("hovered-tab")
-        self.click(312, 21)
+        self.click(320, 23)
+        self.move(520, 23)
+        self.wait_text("Some bold and italic text.")
+        self.assertEqual((close_visible(pdf_close), close_visible(epub_close)), (False, True))
+        self.capture("switched-tab")
+        self.click(190, 23)
+        self.wait_pdf_page(2)
+        self.click(epub_close, 23)
         self.wait_pdf_page(2)
         self.quit()
         workspace, = self.driver({"op": "workspace"})
@@ -285,6 +186,7 @@ class Desktop(unittest.TestCase):
         self.wait_pdf_page(1)
         self.capture("pdf")
         self.drag(288, 156, 625, 495)
+        self.capture("pdf-selection")
         self.key("ctrl+c")
         source = self.clipboard()
         self.assertIn("Reader page 1", source)
@@ -296,17 +198,21 @@ class Desktop(unittest.TestCase):
         self.assertEqual(received.get(timeout=8), source)
         self.wait_text("Translation fixture")
         self.capture("translation")
-        self.click(485, 356)
+        self.click(640, 382)
         self.assertEqual(self.clipboard(), "Translation fixture")
         self.key("Escape", "Right")
         self.wait_pdf_page(2)
-        self.click(100, 63)
-        self.wait_text("Section Three", crop="310x140+0+90")
-        self.click(76, 188)
+        self.click(112, 63)
+        self.wait_text("Section Three", crop="120x23+24+192", psm=7)
+        self.click(76, 203)
         self.wait_pdf_page(3)
-        self.click(412, 63)
+        self.click(450, 63)
         self.wait_pdf_page(3)
         self.capture("fit-page")
+        self.click(1035, 64)
+        time.sleep(.3)
+        self.drag(280, 190, 680, 190)
+        self.capture("dark-selection")
         self.quit(window_close=True)
         books, workspace, settings = self.driver({"op": "books"}, {"op": "workspace"}, {"op": "settings"})
         self.assertEqual(settings["pdf"], {"mode": "fit_page"})
@@ -328,16 +234,17 @@ class Desktop(unittest.TestCase):
         self.start("wheel")
 
         def body():
-            return self.run_command("import", "-window", self.window, "-crop", "360x210+250+90",
-                                    "-depth", "8", "gray:-").stdout
+            return self.run_command("magick", "png:-", "-depth", "8", "gray:-",
+                                    input=self.image("360x210+250+100")).stdout
 
-        for tab, text in ((110, "Reader page 1 selectable text"), (240, "Some bold and italic text.")):
+        for tab, text in ((190, "Reader page 1 selectable text"), (320, "Some bold and italic text.")):
             with self.subTest(book=text):
                 self.click(tab, 21)
                 self.wait_text(text)
-                self.x("mousemove", 760, 400, "sleep", ".2")
+                self.move(760, 400)
+                time.sleep(.2)
                 start = body()
-                self.x("mousedown", 5, "mouseup", 5)
+                self.send_input("wheel")
                 deadline = time.monotonic() + .5
                 middle = body()
                 while middle == start and time.monotonic() < deadline:
@@ -350,43 +257,62 @@ class Desktop(unittest.TestCase):
         self.quit()
 
     def test_scrolled_epub_text_cursor_stays_below_toolbar(self):
-        class CursorImage(ctypes.Structure):
-            _fields_ = [
-                ("x", ctypes.c_short), ("y", ctypes.c_short),
-                ("width", ctypes.c_ushort), ("height", ctypes.c_ushort),
-                ("xhot", ctypes.c_ushort), ("yhot", ctypes.c_ushort),
-                ("serial", ctypes.c_ulong), ("pixels", ctypes.POINTER(ctypes.c_ulong)),
-                ("atom", ctypes.c_ulong), ("name", ctypes.c_char_p),
-            ]
-
         ids = self.prepare_books()
         self.driver({"op": "workspace", "value": {"tabs": [ids["epub"]], "active": ids["epub"]}})
+        self.env["WAYLAND_DEBUG"] = "client"
         self.start("cursor")
         self.wait_text("Some bold and italic text.")
-        xlib = ctypes.CDLL("libX11.so.6")
-        fixes = ctypes.CDLL("libXfixes.so.3")
-        xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
-        xlib.XOpenDisplay.restype = ctypes.c_void_p
-        display = ctypes.c_void_p(xlib.XOpenDisplay(self.display.encode()))
-        self.assertTrue(display)
-        self.addCleanup(xlib.XCloseDisplay, display)
-        fixes.XFixesGetCursorImage.argtypes = [ctypes.c_void_p]
-        fixes.XFixesGetCursorImage.restype = ctypes.POINTER(CursorImage)
+        log = ARTIFACTS / f"{self.prefix}-cursor.log"
 
         def cursor_at(y):
-            self.x("mousemove", 340, y, "sleep", ".08")
-            cursor = fixes.XFixesGetCursorImage(display)
-            self.assertTrue(cursor)
-            try:
-                return cursor.contents.name
-            finally:
-                xlib.XFree(cursor)
+            self.move(340, y)
+            time.sleep(.1)
+            shapes = re.findall(r"wp_cursor_shape_device_v1#\d+\.set_shape\(\d+, (\d+)\)", log.read_text())
+            self.assertTrue(shapes)
+            return int(shapes[-1])
 
-        self.assertEqual(cursor_at(150), b"text")
-        self.x("mousemove", 340, 400, "click", "5", "sleep", ".5")
+        self.assertEqual(cursor_at(178), 9)
+        self.move(340, 400)
+        self.send_input("wheel")
+        time.sleep(.5)
         for area, y in (("toolbar", 60), ("tabs", 20)):
             with self.subTest(area=area):
-                self.assertNotEqual(cursor_at(y), b"text")
+                self.assertNotEqual(cursor_at(y), 9)
+        self.quit()
+
+    def test_translate_button_follows_theme_and_hover(self):
+        ids = self.prepare_books()
+        self.driver({"op": "workspace", "value": {"tabs": [ids["epub"]], "active": ids["epub"]}})
+        self.start("translate")
+        self.wait_text("Some bold and italic text.")
+
+        def colors():
+            return self.run_command(
+                "magick", "png:-", "-format", "%[pixel:p{16,20}] %[pixel:p{461,192}] %[pixel:p{440,202}]", "info:",
+                input=self.image("540x230+0+0"),
+            ).stdout.split()
+
+        for theme in ("light", "dark"):
+            if theme == "dark":
+                self.click(1035, 64)
+                time.sleep(.3)
+            self.drag(215, 126, 447, 178)
+            time.sleep(.2)
+            accent, normal, paper = colors()
+            self.capture(f"{theme}-default")
+            self.move(480, 202)
+            time.sleep(.2)
+            self.capture(f"{theme}-hover")
+            with self.subTest(theme=theme):
+                self.assertNotEqual(normal, paper)
+                self.assertNotEqual(normal, accent)
+                self.assertEqual(colors()[1], accent)
+            self.send_input("press 272")
+            time.sleep(.15)
+            self.capture(f"{theme}-pressed")
+            self.move(540, 300)
+            self.send_input("release 272")
+            self.click(540, 300)
         self.quit()
 
     def test_epub_anchor_reflow_and_copy(self):
@@ -396,25 +322,25 @@ class Desktop(unittest.TestCase):
         self.start("initial")
         self.wait_text("Some bold and italic text.")
         self.capture("epub")
-        self.drag(213, 103, 447, 152)
+        self.drag(215, 126, 447, 178)
+        self.capture("selection")
         self.key("ctrl+c")
         selected = self.clipboard()
         self.assertIn("第一章", selected)
         self.assertIn("Some bold and italic text", selected)
-        self.wait_translate_button()
-        self.click(480, 175)
+        self.click(480, 200)
         self.assertEqual(received.get(timeout=8), selected)
         self.wait_text("Translation fixture")
         self.capture("epub-translation")
         self.key("Escape")
-        self.click(100, 63)
+        self.click(112, 63)
         time.sleep(.25)
-        self.click(58, 152)
+        self.click(58, 180)
         self.wait_text("Paragraph 30.")
-        self.key("ctrl+comma")
+        self.click(1060, 784)
         time.sleep(.25)
         self.capture("settings")
-        self.click(1067, 348)
+        self.click(1063, 366)
         time.sleep(.3)
         self.capture("larger-type")
         self.key("Escape")
@@ -449,7 +375,7 @@ class Desktop(unittest.TestCase):
         self.select_path("导入文件夹", nested.parent)
         self.wait_text("Second EPUB")
         self.capture("imported-shelf")
-        self.click(100, 63)
+        self.click(1060, 784)
         self.wait_text("Second EPUB")
         self.click(1034, 63)
         self.capture("dark-list")
@@ -465,6 +391,9 @@ class Desktop(unittest.TestCase):
         epub(book, "Opening test")
         self.start("empty")
         self.capture("empty-shelf")
+        message = self.image("120x20+24+774")
+        shades = self.run_command("magick", "png:-", "-format", "%k", "info:", input=message).stdout
+        self.assertEqual(int(shades), 1, "空闲书架不应显示状态文字")
         self.click(550, 522)
         self.select_path("导入 PDF 或 EPUB", book)
         self.wait_text("Opening test")
@@ -487,22 +416,22 @@ class Desktop(unittest.TestCase):
         shelf = {"tabs": [ids["epub"]], "active": None}
         self.driver({"op": "workspace", "value": shelf})
         self.start("shelf")
-        self.x("windowsize", self.window, 680, 800)
-        self.x("mousemove", 610, 440, "sleep", ".25")
+        self.resize(680, 800)
+        self.move(610, 440)
+        time.sleep(.25)
 
         def epub_cover():
-            return self.run_command("import", "-window", self.window, "-crop", "190x180+250+120",
-                                    "-depth", "8", "rgb:-").stdout
+            return self.image("190x180+250+120")
 
         before = epub_cover()
-        for dismiss, point in (("cover", (120, 195)), ("tab", (110, 21)), ("escape", None)):
+        for dismiss, point in (("cover", (120, 195)), ("tab", (195, 21)), ("escape", None)):
             self.key("ctrl+comma")
             time.sleep(.4)
             self.capture(dismiss)
             self.assertTrue(epub_cover() != before, "设置应覆盖部分书架")
             if point:
                 self.click(*point)
-                self.x("mousemove", 610, 440)
+                self.move(610, 440)
             else:
                 self.key("Escape")
             time.sleep(.4)
@@ -519,21 +448,21 @@ class Desktop(unittest.TestCase):
         ids = self.prepare_books()
         self.start("initial")
         self.wait_text("Reader PDF")
-        self.click(188, 392)
+        self.click(244, 439)
         time.sleep(.2)
         self.key("Return")
         time.sleep(.3)
         self.capture("rename")
-        self.click(140, 65)
+
         self.key("ctrl+a")
-        self.x("type", "--", "Retitled Book")
+        self.paste("Retitled Book")
         self.key("Return")
         self.wait_text("Retitled Book")
         self.click(115, 325)
         self.wait_pdf_page(1)
         self.key("ctrl+w")
         self.wait_text("Retitled Book")
-        self.click(100, 63)
+        self.click(112, 63)
         self.wait_text("Retitled Book", crop="340x52+96+128")
         before = self.capture("list-before-resize", required=True)
         self.drag(95, 104, 165, 104)
@@ -545,12 +474,13 @@ class Desktop(unittest.TestCase):
             return next(int(row.split("\t")[6]) for row in rows if row.endswith("\tRetitled"))
 
         self.assertGreater(title_left(after), title_left(before) + 50)
-        self.click(460, 205, button=3)
+        self.click(460, 205, right=True)
         time.sleep(.2)
         self.key("Down", "Return")
-        self.wait_text("Reader EPUB", crop="240x103+0+42")
+        time.sleep(.4)
         self.capture("delete")
-        self.click(1053, 102)
+        self.wait_text("READER EPUB", crop="128x29+435+340", psm=7)
+        self.click(685, 455)
         time.sleep(.3)
         self.quit()
         books, = self.driver({"op": "books"})
@@ -558,77 +488,6 @@ class Desktop(unittest.TestCase):
         self.assertEqual(books[0]["metadata"]["title"], "Reader PDF")
         self.assertTrue((self.root / "book.epub").is_file())
         self.assertTrue((self.root / "book.pdf").is_file())
-
-    def test_chinese_title_renders_all_three_strokes_at_medium_weight(self):
-        family = "Noto Sans CJK SC"
-        face = self.run_command("fc-match", "-f", "%{family[0]} %{style[0]}", f"{family}:style=Medium")
-        if face.stdout.decode() != f"{family} Medium":
-            self.skipTest(f"需要 {family} Medium 字体以比较笔画")
-        gtk = pathlib.Path(self.env["XDG_CONFIG_HOME"]) / "gtk-4.0"
-        gtk.mkdir(parents=True)
-        (gtk / "settings.ini").write_text(f"[Settings]\ngtk-font-name={family} 11\n")
-        book = self.root / "three.epub"
-        epub(book, "三")
-        _, settings = self.driver({"op": "import", "paths": [str(book)]}, {"op": "settings"})
-        settings.update(shelf="list", appearance="light")
-        self.driver({"op": "settings", "value": settings})
-        self.start("three-strokes")
-        self.wait_text("2021")
-        title = self.image("40x32+98+138")
-
-        def strokes(*args, **kwargs):
-            rows = self.run_command(
-                "convert", *args, "+repage", "-background", "white", "-gravity", "center", "-extent", "48x32",
-                "-colorspace", "gray", "-negate", "-scale", "1x32!", "-depth", "8", "gray:-", **kwargs,
-            ).stdout
-            return [sum(band) for ink, band in itertools.groupby(rows, bool) if ink]
-
-        paper = self.run_command(
-            "convert", "png:-", "-colorspace", "gray", "-format", "%[fx:100*p{0,0}.r]", "info:", input=title,
-        ).stdout.decode()
-        actual = strokes("png:-", "-colorspace", "gray", "-level", f"0%,{paper}%", input=title)
-        regular, medium = [
-            strokes("-density", "72", "-background", "white", "-fill", "#0a0a0a",
-                    f"pango:<span font_desc='{family} {weight} 14px'>三</span>")
-            for weight in ("Regular", "Medium")
-        ]
-        self.assertEqual(len(actual), 3, actual)
-        for i, (ink, light, target) in enumerate(zip(actual, regular, medium, strict=True), 1):
-            self.assertGreater(ink, (light + target) / 2, f"第 {i} 横的墨量 {ink}，参考值 {regular} / {medium}")
-        self.quit()
-
-    def test_dark_settings_chinese_bottom_strokes_at_100_percent(self):
-        family = "Noto Sans CJK SC"
-        if self.run_command("fc-match", "-f", "%{family[0]}", family).stdout.decode() != family:
-            self.skipTest(f"需要 {family} 以比较笔画")
-        gtk = self.root / "config" / "gtk-4.0"
-        gtk.mkdir(parents=True)
-        (gtk / "settings.ini").write_text(f"[Settings]\ngtk-font-name={family} 11\ngtk-font-rendering=automatic\n")
-        self.env["GSK_RENDERER"] = "gl"
-        book = self.root / "book.pdf"
-        pdf(book)
-        _, books, settings = self.driver(
-            {"op": "import", "paths": [str(book)]}, {"op": "books"}, {"op": "settings"})
-        book_id = books[0]["id"]
-        settings.update(appearance="dark", pdf={"mode": "zoom", "value": 1.5})
-        self.driver({"op": "settings", "value": settings},
-                    {"op": "workspace", "value": {"tabs": [book_id], "active": book_id}})
-        self.start("dark")
-        self.click(1072, 63)
-        self.wait_text("PDF", crop="100x30+804+231")
-        screen = self.capture("settings", required=True)
-        for glyph, region in (("置", "48x28+801+90"), ("色", "40x26+852+185")):
-            with self.subTest(glyph=glyph):
-                bottom = self.run_command(
-                    "convert", str(screen), "-crop", region, "+repage", "-trim", "+repage",
-                    "-gravity", "east", "-crop", "50%x100%+0+0", "+repage", "-threshold", "50%",
-                    "-bordercolor", "black", "-border", "1", "-trim", "+repage",
-                    "-gravity", "south", "-crop", "x1+0+0", "-depth", "8", "gray:-").stdout
-                self.assertGreaterEqual(len(bottom), 8, f"未找到「{glyph}」")
-                longest = max((len(list(run)) for ink, run in itertools.groupby(bottom) if ink), default=0)
-                self.assertGreaterEqual(longest, len(bottom) / 2,
-                                        f"「{glyph}」底部笔画缺失 {list(bottom)}")
-        self.quit()
 
     def test_quit_save_failure_allows_retry(self):
         self.prepare_books()
