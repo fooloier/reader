@@ -110,9 +110,9 @@ class Desktop(WaylandDesktop):
         else:
             self.assertEqual(books[0]["location"]["anchor"], "p31")
 
-    def prepare_books(self):
+    def prepare_books(self, page_content=None):
         source = self.root / "book.pdf"
-        pdf(source, "Reader PDF", pages=12, page_height=330,
+        pdf(source, "Reader PDF", pages=12, page_height=330, page_content=page_content,
             bookmarks=[("Section One", 0), ("Section Three", 2)])
         electronic = self.root / "book.epub"
         epub(electronic, "Reader EPUB")
@@ -124,13 +124,18 @@ class Desktop(WaylandDesktop):
         self.driver({"op": "settings", "value": settings})
         return ids
 
-    def translation_server(self, translation="Translation fixture"):
+    def translation_server(self, translation="Translation fixture", *, fail_first=False):
         received = queue.Queue()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
+                nonlocal fail_first
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 received.put(data["messages"][0]["content"].split("\n\n", 1)[1])
+                if fail_first:
+                    fail_first = False
+                    self.send_error(429)
+                    return
                 body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": translation}}]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -237,6 +242,77 @@ class Desktop(WaylandDesktop):
         self.quit()
         workspace, = self.driver({"op": "workspace"})
         self.assertEqual(workspace, {"tabs": [ids["pdf"]], "active": ids["pdf"]})
+
+    def test_pdf_cross_page_body_translation(self):
+        def annotated(i, body):
+            header = b"BT /F1 12 Tf 40 315 Td (Chapter One) Tj ET\n"
+            note = (b"BT /F1 24 Tf 40 205 Td (See results) Tj /F1 14 Tf 9 Ts (1) Tj 0 Ts ET\n"
+                    b"/Note BMC /Span BMC BT /F1 14 Tf 40 92 Td (Tagged note) Tj ET EMC EMC\n"
+                    b"BT /F1 14 Tf 40 50 Td (1 Source note) Tj 0 -16 Td (continued here) Tj ET\n")
+            footer = f"BT /F1 12 Tf 295 10 Td ({41 + i}) Tj ET".encode()
+            return header + body + b"\n" + note + footer
+
+        ids = self.prepare_books(annotated)
+        received = self.translation_server(fail_first=True)
+        self.driver({"op": "workspace", "value": {"tabs": [ids["pdf"]], "active": ids["pdf"]}})
+        self.start("body")
+        self.wait_pdf_page(1)
+        self.drag(625, 495, 288, 156)
+        self.key("ctrl+c")
+        raw = self.clipboard()
+        self.assertIn("Tagged note", raw)
+        self.assertIn("1 Source note", raw)
+        self.assertIn("continued here", raw)
+        self.assertIn("41", raw)
+        self.assertIn("Chapter One", raw)
+        self.key("ctrl+shift+t")
+        body = received.get(timeout=8)
+        self.assertEqual(body, "Reader page 1 selectable text\nSee results1\nReader page 2 selectable text")
+        time.sleep(.2)
+        self.capture("retry")
+        self.click(650, 334)
+        self.assertEqual(received.get(timeout=4), body)
+        self.wait_text("Translation fixture")
+        self.capture("body")
+        self.click(640, 382)
+        self.assertEqual(self.clipboard(), "Translation fixture")
+        self.key("ctrl+c")
+        self.assertEqual(self.clipboard(), raw)
+        self.key("Escape")
+        self.click(1035, 64)
+        self.drag(288, 156, 625, 495)
+        self.key("ctrl+c")
+        self.assertEqual(self.clipboard(), raw)
+        self.drag(288, 156, 563, 495)
+        self.key("ctrl+c")
+        last_line = self.clipboard().splitlines()[-1]
+        self.assertTrue(last_line.startswith("Reader page 2"))
+        self.click(590, 520)
+        self.assertEqual(received.get(timeout=4), body.rsplit("\n", 1)[0] + "\n" + last_line)
+        self.wait_text("Translation fixture")
+        self.capture("dark-body")
+        self.key("Escape")
+        self.drag(288, 374, 392, 390)
+        self.key("ctrl+c")
+        note = self.clipboard()
+        self.assertIn("1 Source note", note)
+        self.key("ctrl+shift+t")
+        self.assertEqual(received.get(timeout=4), note)
+        self.wait_text("Translation fixture")
+        self.key("Escape")
+        self.drag(545, 417, 360, 450)
+        self.key("ctrl+c")
+        margins = self.clipboard()
+        self.assertEqual(margins, "41\nChapter One")
+        self.key("ctrl+shift+t")
+        time.sleep(.2)
+        self.capture("no-body")
+        self.key("Escape", "ctrl+shift+t")
+        with self.assertRaises(queue.Empty):
+            received.get(timeout=.4)
+        self.key("ctrl+c")
+        self.assertEqual(self.clipboard(), margins)
+        self.quit()
 
     def test_pdf_cross_page_copy_translate_and_resume(self):
         ids = self.prepare_books()

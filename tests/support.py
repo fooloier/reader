@@ -20,13 +20,15 @@ def rust_test_count(output):
     return sum(map(int, results))
 
 
-def pdf(path, title="Fixture PDF", pages=3, bookmarks=None, page_height=800):
+def pdf(path, title="Fixture PDF", pages=3, bookmarks=None, page_height=800, page_content=None):
     objects = [b"<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>", b"", b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", f"<< /Title ({title}) /Author (Test Author) /CreationDate (D:20200101000000) >>".encode(), b"<< /Type /Outlines /First 6 0 R /Last 6 0 R /Count 1 >>", b"<< /Title (Chapter one) /Parent 5 0 R /Dest [7 0 R /Fit] >>"]
     page_ids = []
     for i in range(pages):
         page_id = len(objects) + 1
         page_ids.append(page_id)
         content = f"BT /F1 24 Tf 40 {page_height - 70} Td (Reader page {i + 1} selectable text) Tj ET".encode()
+        if page_content is not None:
+            content = page_content(i, content)
         objects.extend([f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 {page_height}] /Resources << /Font << /F1 3 0 R >> >> /Contents {page_id + 1} 0 R >>".encode(), b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"\nendstream"])
     objects[1] = f"<< /Type /Pages /Kids [{' '.join(f'{i} 0 R' for i in page_ids)}] /Count {pages} >>".encode()
     if bookmarks is not None:

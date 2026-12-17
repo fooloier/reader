@@ -91,17 +91,6 @@ impl Pdf {
     fn page_at(&self, y: f32) -> usize {
         self.tops.partition_point(|top| *top <= y).saturating_sub(1)
     }
-
-    fn selection_text(&self, selection: DocumentSelection) -> String {
-        selection
-            .pages()
-            .filter_map(|i| {
-                let text = self.text(i)?;
-                text.text_for_runs(selection.runs_on(i, text)?)
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
 }
 
 struct Pane {
@@ -317,14 +306,13 @@ impl Pane {
                 let BookDocument::Pdf(pdf) = book.as_ref() else {
                     unreachable!()
                 };
-                pdf.selection_text(selection)
+                selection.text(|i| pdf.text(i))
             })
             .await;
             if pane.gesture.get() == gesture
-                && let Ok(text) = result
+                && let Ok((raw, body)) = result
             {
-                pane.reading.translation.update(text);
-                pane.reading.translation.release(point);
+                pane.reading.translation.release_selection(point, raw, body);
             }
         });
     }

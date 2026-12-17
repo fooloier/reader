@@ -10,12 +10,14 @@ use std::{cell::Cell, rc::Rc};
 #[derive(Clone, PartialEq)]
 struct Snapshot {
     text: String,
+    body: Option<String>,
     release: Option<Point<Points>>,
 }
 
 #[derive(Clone, PartialEq)]
 enum ResultState {
     Closed,
+    NoBody,
     Loading,
     Ready(String),
     Failed(String),
@@ -74,11 +76,18 @@ impl Translation {
     }
 
     pub fn release(&self, point: Point<Points>) {
-        let text = self.selection.get_untracked();
+        self.release_selection(point, self.selection.get_untracked(), None);
+    }
+
+    pub fn release_selection(&self, point: Point<Points>, text: String, body: Option<String>) {
         if !text.trim().is_empty() {
             let origin = self.origin.get();
             let release = Some(Point::new(point.x - origin.x, point.y - origin.y));
-            self.snapshot.set(Some(Snapshot { text, release }));
+            self.snapshot.set(Some(Snapshot {
+                text,
+                body,
+                release,
+            }));
         }
     }
 
@@ -92,14 +101,11 @@ impl Translation {
         })
     }
 
-    fn source(&self) -> String {
-        self.snapshot
-            .get_untracked()
-            .map_or_else(|| self.selection.get_untracked(), |s| s.text)
-    }
-
     pub fn copy_source(&self) {
-        let text = self.source();
+        let text = self
+            .snapshot
+            .get_untracked()
+            .map_or_else(|| self.selection.get_untracked(), |s| s.text);
         if !text.is_empty() {
             let _answer = set_clipboard_text(text);
         }
@@ -111,15 +117,26 @@ impl Translation {
     }
 
     pub fn translate(&self) {
-        let text = self.source();
-        if text.trim().is_empty() || self.result.get_untracked() == ResultState::Loading {
+        if self.result.get_untracked() == ResultState::Loading {
             return;
         }
-        if self.snapshot.get_untracked().is_none() {
+        let text = if let Some(snapshot) = self.snapshot.get_untracked() {
+            snapshot.body.unwrap_or(snapshot.text)
+        } else {
+            let text = self.selection.get_untracked();
+            if text.trim().is_empty() {
+                return;
+            }
             self.snapshot.set(Some(Snapshot {
                 text: text.clone(),
+                body: None,
                 release: None,
             }));
+            text
+        };
+        if text.trim().is_empty() {
+            self.result.set(ResultState::NoBody);
+            return;
         }
         self.result.set(ResultState::Loading);
         let reply = self.service.translate(&text);
@@ -186,12 +203,19 @@ impl Translation {
             )));
             let close = translator.clone();
             let (badge_label, badge_variant) = match &state {
+                ResultState::NoBody => ("待选择", BadgeVariant::Outline),
                 ResultState::Loading => ("翻译中", BadgeVariant::Live),
                 ResultState::Ready(_) => ("就绪", BadgeVariant::Outline),
                 ResultState::Failed(_) => ("错误", BadgeVariant::Accent),
                 ResultState::Closed => unreachable!(),
             };
             let body = match state {
+                ResultState::NoBody => view()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .child(ui::body_text("未检测到正文，请重新选择"))
+                    .into_element(),
                 ResultState::Loading => view()
                     .flex_1()
                     .items_center()

@@ -1,5 +1,8 @@
 //! PDF glyph extraction and selection in normalized page coordinates.
 
+#[path = "body.rs"]
+mod body;
+
 use std::ops::RangeInclusive;
 
 use hayro::hayro_interpret::font::{Glyph, GlyphRun};
@@ -8,6 +11,7 @@ use hayro::hayro_interpret::{
     BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
     InterpreterCache, InterpreterSettings, SoftMask, TransformExt, interpret_page,
 };
+use hayro::hayro_syntax::object::Dict;
 use kurbo::{BezPath, Point, Rect, Shape};
 
 use super::Document;
@@ -105,6 +109,9 @@ fn dist2(p: NormPoint, r: NormRect) -> f32 {
 struct Run {
     text: String,
     rect: NormRect,
+    baseline: f32,
+    em: f32,
+    note: bool,
 }
 
 /// A device that ignores everything except glyphs, recording each one's unicode text
@@ -113,6 +120,7 @@ struct Collector {
     runs: Vec<Run>,
     page_w: f32,
     page_h: f32,
+    note_stack: Vec<bool>,
 }
 
 impl<'a> Device<'a> for Collector {
@@ -122,6 +130,15 @@ impl<'a> Device<'a> for Collector {
     fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
     fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
+
+    fn begin_marked_content(&mut self, tag: &[u8], _: Option<&Dict<'_>>) {
+        let note = matches!(tag, b"Note" | b"FENote") || self.note_stack.last() == Some(&true);
+        self.note_stack.push(note);
+    }
+
+    fn end_marked_content(&mut self) {
+        self.note_stack.pop();
+    }
 
     fn draw_glyph_run(
         &mut self,
@@ -193,7 +210,16 @@ impl Collector {
             w: ((bbox.x1 - bbox.x0) as f32 / self.page_w).clamp(0.0, 1.0),
             h: ((bbox.y1 - bbox.y0) as f32 / self.page_h).clamp(0.0, 1.0),
         };
-        self.runs.push(Run { text, rect });
+        let [_, _, c, d, _, y] = m.as_coeffs();
+        // Hayro scales glyphs from a 1000-unit em before applying the text transform.
+        let em = (c.hypot(d) * 1000.) as f32 / self.page_h;
+        self.runs.push(Run {
+            text,
+            rect,
+            baseline: y as f32 / self.page_h,
+            em,
+            note: self.note_stack.last() == Some(&true),
+        });
     }
 }
 
@@ -218,6 +244,7 @@ pub fn extract_page_text(doc: &Document, index: usize) -> Option<PageText> {
         runs: Vec::new(),
         page_w,
         page_h,
+        note_stack: Vec::new(),
     };
     interpret_page(page, &mut ctx, &mut collector);
     Some(PageText::new(collector.runs))
@@ -301,7 +328,7 @@ impl PageText {
     /// the compare — an unreliable space rect mustn't force a break). With `newlines`, a
     /// baseline change becomes a newline and a horizontal gap a space (the readable
     /// reconstruction); without it, either one becomes a single space (the one-line join).
-    fn join_runs(runs: &[Run], newlines: bool) -> String {
+    fn join_runs<'a>(runs: impl IntoIterator<Item = &'a Run>, newlines: bool) -> String {
         let mut out = String::new();
         let mut prev: Option<&Run> = None;
         for run in runs {
@@ -464,7 +491,11 @@ impl PageText {
     }
 
     pub(crate) fn text_for_runs(&self, runs: RangeInclusive<usize>) -> Option<String> {
-        let raw = Self::join_runs(&self.runs[runs], true);
+        Self::readable_text(&self.runs[runs])
+    }
+
+    fn readable_text<'a>(runs: impl IntoIterator<Item = &'a Run>) -> Option<String> {
+        let raw = Self::join_runs(runs, true);
         let text = raw
             .lines()
             .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -514,6 +545,9 @@ mod tests {
         Run {
             text: text.to_string(),
             rect: NormRect { x, y, w, h },
+            baseline: y + h,
+            em: h,
+            note: false,
         }
     }
 
@@ -600,6 +634,123 @@ mod tests {
             assert_eq!(highlighted(5), Some(rects(&[1, 0])));
             assert_eq!(highlighted(6), None);
         }
+    }
+
+    fn select(
+        pages: &[PageText],
+        start: (usize, usize),
+        end: (usize, usize),
+    ) -> (String, Option<String>) {
+        let point = |(page, index): (usize, usize)| {
+            let rect = pages[page].runs[index].rect;
+            PagePoint {
+                page,
+                point: NormPoint {
+                    x: rect.x + rect.w / 2.,
+                    y: rect.center_y(),
+                },
+            }
+        };
+        let anchor = point(start);
+        let head = point(end);
+        let forward = DocumentSelection { anchor, head }.text(|i| pages.get(i));
+        let reverse = DocumentSelection {
+            anchor: head,
+            head: anchor,
+        }
+        .text(|i| pages.get(i));
+        assert_eq!(forward, reverse);
+        forward
+    }
+
+    #[test]
+    fn cross_page_checks_whole_lines_but_returns_only_selected_runs_in_draw_order() {
+        let page = |number, x| {
+            PageText::new(vec![
+                run("Chapter", 0.4, 0.03, 0.2, 0.012),
+                run("before", 0.1, 0.4, 0.3, 0.02),
+                run("after", 0.1, 0.2, 0.3, 0.02),
+                run(number, x, 0.95, 0.02, 0.012),
+            ])
+        };
+        let pages = [page("19", 0.9), page("20", 0.08), page("21", 0.9)];
+        assert_eq!(
+            select(&pages, (0, 2), (2, 1)),
+            (
+                "after\n19\nChapter\nbefore\nafter\n20\nChapter\nbefore".into(),
+                Some("after\nbefore\nafter\nbefore".into())
+            )
+        );
+        assert_eq!(
+            select(&pages, (0, 3), (1, 0)),
+            ("19\nChapter".into(), Some(String::new()))
+        );
+        assert_eq!(select(&pages, (0, 2), (0, 3)), ("after\n19".into(), None));
+    }
+
+    #[test]
+    fn cross_page_recognizes_mirrored_running_titles_and_circled_notes() {
+        let pages = [
+            PageText::new(vec![
+                run("书名", 0.08, 0.03, 0.12, 0.015),
+                run("32", 0.88, 0.03, 0.04, 0.015),
+                run("正文", 0.1, 0.3, 0.2, 0.02),
+                run("①", 0.3, 0.3, 0.02, 0.02),
+                run("①注释", 0.1, 0.85, 0.2, 0.014),
+            ]),
+            PageText::new(vec![
+                run("33", 0.08, 0.03, 0.04, 0.015),
+                run("书名", 0.8, 0.03, 0.12, 0.015),
+                run("续文", 0.1, 0.2, 0.2, 0.02),
+            ]),
+        ];
+        assert_eq!(
+            select(&pages, (0, 2), (1, 2)).1.as_deref(),
+            Some("正文①\n续文")
+        );
+    }
+
+    #[test]
+    fn cross_page_keeps_unconfirmed_numbers_lists_and_repeated_body_lines() {
+        let page = |year, item| {
+            PageText::new(vec![
+                run("Repeated body", 0.1, 0.07, 0.3, 0.02),
+                run("next line", 0.1, 0.094, 0.3, 0.02),
+                run("paragraph", 0.1, 0.5, 0.3, 0.02),
+                run(year, 0.1, 0.8, 0.2, 0.012),
+                run(item, 0.1, 0.9, 0.3, 0.012),
+            ])
+        };
+        let pages = [
+            page("2026 results", "1. list item"),
+            page("2025 results", "2. list item"),
+        ];
+        assert_eq!(select(&pages, (0, 0), (1, 4)).1, None);
+    }
+
+    #[test]
+    fn cross_page_matches_the_whole_note_marker_even_outside_the_selection() {
+        let pages = [
+            PageText::new(vec![
+                run("Body", 0.1, 0.3, 0.2, 0.02),
+                run("12", 0.3, 0.3, 0.02, 0.012),
+                run("end", 0.1, 0.6, 0.2, 0.02),
+                run("1. item", 0.1, 0.72, 0.2, 0.014),
+                run("12. footnote", 0.1, 0.81, 0.2, 0.014),
+                run("continued", 0.11, 0.83, 0.2, 0.014),
+                run("2026", 0.5, 0.96, 0.05, 0.014),
+            ]),
+            PageText::new(vec![]),
+            sample(),
+        ];
+        assert_eq!(
+            select(&pages, (0, 2), (2, 0)).1.as_deref(),
+            Some("end\n1. item\n2026\nHello")
+        );
+        assert_eq!(
+            select(&pages, (0, 4), (0, 5)),
+            ("12. footnote\ncontinued".into(), None)
+        );
     }
 
     #[test]
