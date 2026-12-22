@@ -19,8 +19,7 @@ fn main() -> anyhow::Result<()> {
         size: (1100, 800),
         ..Default::default()
     };
-    let mut root = platform::Root::of::<ReaderApp>()
-        .tokens(ely_nsh_base::theme::tokens("orthographic").expect("ELY Orthographic theme"));
+    let mut root = platform::Root::of::<ReaderApp>().tokens(reader::reader_tokens());
     for asset in ely_nsh_base::assets() {
         let is_font =
             asset.kind == nsh_core::element::AssetKind::Font || asset.uri.ends_with(".woff2");

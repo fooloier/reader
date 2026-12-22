@@ -8,7 +8,7 @@ use crate::{
     ui::{self, Glyph},
 };
 use anyhow::Result;
-use ely_nsh_base::{CalloutVariant, EmptyStateVariant, IconGlyph, tokens::space};
+use ely_nsh_base::{CalloutVariant, IconGlyph, tokens::space};
 use nsh_core::prelude::*;
 use reader_core::{Book, BookId, EpubSettings, Format, Location, PdfSettings};
 use reader_runtime::epub::{EpubBook, encode_component};
@@ -376,12 +376,7 @@ impl Reading {
                 .items_center()
                 .justify_center()
                 .p(space::S3)
-                .child(
-                    ely_nsh_base::empty_state()
-                        .variant(EmptyStateVariant::Inline)
-                        .title("暂无书签")
-                        .body("此书没有可跳转的书签"),
-                )
+                .child(ui::empty_message("暂无书签", "此书没有可跳转的书签"))
                 .into_element()
         } else {
             let reader = self.clone();

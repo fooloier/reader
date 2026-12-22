@@ -218,6 +218,31 @@ class Desktop(WaylandDesktop):
         self.assertNotEqual(title, background)
         self.assertEqual(title, close)
 
+        def divider_x(y):
+            bounds = self.run_command(
+                "magick", "png:-", "-format", "%@", "info:", input=self.image(f"16x10+81+{y}"),
+            ).stdout.decode()
+            width, _, left, _ = map(int, re.split(r"[x+]", bounds))
+            self.assertEqual(width, 1)
+            return left
+
+        self.assertEqual(divider_x(16), divider_x(59), "Reader 和导入工具组的分隔线应对齐")
+
+        def ink_center(x, width):
+            bounds = self.run_command(
+                "magick", "png:-", "-crop", f"{width}x34+{x}+4", "+repage",
+                "-colorspace", "gray", "-threshold", "55%", "-negate", "-format", "%@", "info:",
+                input=strip,
+            ).stdout.decode()
+            _, height, _, top = map(int, re.split(r"[x+]", bounds))
+            self.assertGreater(height, 0)
+            return top + height / 2
+
+        brand = ink_center(28, 54)
+        for label, x, width in (("书架", 110, 34), ("Reader PDF", 170, 80), ("关闭", pdf_close - 8, 16)):
+            with self.subTest(label=label):
+                self.assertAlmostEqual(ink_center(x, width), brand, delta=1)
+
         def close_visible(x):
             crop = self.image(f"14x14+{x - 7}+17")
             shades = self.run_command("magick", "png:-", "-format", "%k", "info:", input=crop).stdout
@@ -336,7 +361,7 @@ class Desktop(WaylandDesktop):
         self.assertEqual(self.clipboard(), source)
         self.key("ctrl+shift+t")
         self.assertEqual(received.get(timeout=8), source)
-        self.wait_text("Translation fixture")
+        self.wait_text("Translation fixture", crop="350x100+310+215")
         self.capture("translation")
         self.click(640, 382)
         self.assertEqual(self.clipboard(), "Translation fixture")
@@ -512,10 +537,11 @@ class Desktop(WaylandDesktop):
         self.wait_text("Some bold and italic text.")
 
         def colors():
-            return self.run_command(
-                "magick", "png:-", "-format", "%[pixel:p{16,20}] %[pixel:p{461,192}] %[pixel:p{440,202}]", "info:",
-                input=self.image("540x230+0+0"),
-            ).stdout.split()
+            line = self.run_command(
+                "magick", "png:-", "-depth", "8", "rgb:-", input=self.image("24x1+440+202"),
+            ).stdout
+            pixels = list(zip(line[::3], line[1::3], line[2::3]))
+            return pixels[0], pixels[15], pixels[16], pixels[-1]
 
         for theme in ("light", "dark"):
             if theme == "dark":
@@ -523,18 +549,23 @@ class Desktop(WaylandDesktop):
                 time.sleep(.3)
             self.drag(215, 126, 447, 178)
             time.sleep(.2)
-            accent, normal, paper = colors()
+            paper, border, inset, normal = colors()
             self.capture(f"{theme}-default")
             self.move(480, 202)
             time.sleep(.2)
             self.capture(f"{theme}-hover")
-            with self.subTest(theme=theme):
-                self.assertNotEqual(normal, paper)
-                self.assertNotEqual(normal, accent)
-                self.assertEqual(colors()[1], accent)
+            hover = colors()[-1]
             self.send_input("press 272")
             time.sleep(.15)
             self.capture(f"{theme}-pressed")
+            pressed = colors()[-1]
+            with self.subTest(theme=theme):
+                self.assertNotEqual(normal, paper)
+                self.assertNotEqual(normal, border)
+                self.assertEqual(inset, normal, "翻译按钮只保留一像素细边")
+                self.assertEqual(len({normal, hover, pressed}), 3)
+                for fill in (normal, hover, pressed):
+                    self.assertEqual(sum(fill) > 3 * 128, theme == "light")
             self.move(540, 300)
             self.send_input("release 272")
             self.click(540, 300)
@@ -664,6 +695,37 @@ class Desktop(WaylandDesktop):
         self.assertEqual(settings["shelf"], "list")
         self.assertEqual(settings["appearance"], "dark")
         self.assertEqual({path: path.read_bytes() for path in originals}, originals)
+
+    def test_toolbar_switches_show_destination(self):
+        self.prepare_books()
+        self.start("toolbar")
+
+        def hint(x, name):
+            self.move(550, 60)
+            time.sleep(.2)
+            background, toolbar = self.run_command(
+                "magick", "png:-", "-format", f"%[pixel:p{{{x - 11},60}}] %[pixel:p{{550,60}}]", "info:",
+                input=self.image("1100x86+0+0"),
+            ).stdout.split()
+            with self.subTest(name=name):
+                self.assertEqual(background, toolbar, "切换按钮不应保留选中底色")
+            self.move(x, 63)
+            time.sleep(.75)
+            self.capture(name)
+            return self.run_command(
+                "magick", "png:-", "-colorspace", "gray", "-threshold", "50%", "-depth", "8", "gray:-",
+                input=self.image(f"72x16+{x - 36}+19"),
+            ).stdout
+
+        to_list = hint(113, "to-list")
+        self.click(113, 63)
+        to_cards = hint(113, "to-cards")
+        to_dark = hint(1035, "to-dark")
+        self.click(1035, 63)
+        to_light = hint(1035, "to-light")
+        self.assertTrue(to_list != to_cards, "切换书架布局后提示应更新")
+        self.assertTrue(to_dark != to_light, "切换明暗主题后提示应更新")
+        self.quit()
 
     def test_empty_shelf_import_and_keyboard_theme(self):
         book = self.root / "first.epub"

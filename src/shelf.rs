@@ -3,8 +3,7 @@ use crate::{
     ui::{self, Glyph},
 };
 use ely_nsh_base::{
-    AlertDialogVariant, DialogVariant, EmptyStateVariant, HeadingVariant, IconGlyph, KbdVariant,
-    Size as ElySize,
+    AlertDialogVariant, DialogVariant, IconGlyph, Size as ElySize,
     motion::state_transition,
     tokens::{color, radius, space, stroke},
 };
@@ -20,16 +19,14 @@ use std::{cell::Cell, rc::Rc};
 
 pub fn layout_button(app: Rc<State>) -> impl IntoElement {
     let settings = app.settings;
+    let target = computed(move || match settings.with(|s| s.shelf) {
+        ShelfLayout::Cards => ("切换到列表模式", Glyph::Ely(IconGlyph::Menu)),
+        ShelfLayout::List => ("切换到卡片模式", Glyph::Ely(IconGlyph::Grid)),
+    });
     ui::tool_button(
         "shelf-layout",
-        "切换书架布局",
-        move || {
-            if settings.with(|s| s.shelf) == ShelfLayout::Cards {
-                Glyph::Ely(IconGlyph::Menu)
-            } else {
-                Glyph::Ely(IconGlyph::Grid)
-            }
-        },
+        move || target.get().0,
+        move || target.get().1,
         move || {
             app.configure(|s| {
                 s.shelf = match s.shelf {
@@ -39,7 +36,6 @@ pub fn layout_button(app: Rc<State>) -> impl IntoElement {
             });
         },
     )
-    .selected(move || settings.with(|s| s.shelf == ShelfLayout::List))
 }
 
 pub fn view(app: Rc<State>) -> impl IntoElement {
@@ -71,55 +67,24 @@ pub fn view(app: Rc<State>) -> impl IntoElement {
 fn empty_view(app: Rc<State>) -> impl IntoElement {
     let busy = app.busy;
     let import_files = app.clone();
-    let import_folder = app.clone();
-    #[cfg(target_os = "macos")]
-    let modifier = "⌘";
-    #[cfg(not(target_os = "macos"))]
-    let modifier = "Ctrl";
     nsh_core::prelude::view()
         .flex_1()
         .items_center()
         .justify_center()
-        .gap(space::S2)
-        .p(space::S5)
-        .child(
-            ely_nsh_base::empty_state()
-                .test_id("empty-import")
-                .variant(EmptyStateVariant::Plate)
-                .title("书架为空")
-                .body("支持本地 PDF 和 EPUB，导入后保留原文件不动。")
-                .action("导入文件…")
-                .on_action(move || {
-                    if !busy.get_untracked() {
-                        import_files.choose_import(false);
-                    }
-                }),
-        )
+        .gap(space::S5)
+        .child(ui::open_book())
+        .child(ui::empty_message(
+            "书架为空",
+            "支持本地 PDF 和 EPUB，导入后保留原文件不动。",
+        ))
         .child(
             nsh_core::prelude::view()
-                .flex_row()
-                .items_center()
-                .gap(space::S4)
+                .gap(space::S2)
                 .child(
-                    ui::outline_button("empty-import-folder", "导入文件夹…", move || {
-                        import_folder.choose_import(true)
-                    })
-                    .disabled(busy),
+                    ui::import_button(false, move || import_files.choose_import(false))
+                        .disabled(busy),
                 )
-                .child(
-                    ely_nsh_base::kbd()
-                        .keys(vec![modifier.into(), "O".into()])
-                        .action("导入文件")
-                        .variant(KbdVariant::Outline)
-                        .size(ElySize::Small),
-                )
-                .child(
-                    ely_nsh_base::kbd()
-                        .keys(vec![modifier.into(), "Shift".into(), "O".into()])
-                        .action("导入文件夹")
-                        .variant(KbdVariant::Outline)
-                        .size(ElySize::Small),
-                ),
+                .child(ui::import_button(true, move || app.choose_import(true)).disabled(busy)),
         )
 }
 
@@ -140,12 +105,11 @@ fn cards(app: Rc<State>, width: Signal<f32>, books: Vec<Book>) -> impl IntoEleme
                 .px(px(INSET))
                 .pt(space::S4)
                 .pb(space::S1)
-                .child(
-                    ely_nsh_base::heading()
-                        .variant(HeadingVariant::Section)
-                        .index(format!("{count:02}"))
-                        .text("书架"),
-                ),
+                .flex_row()
+                .items_center()
+                .gap(space::S2)
+                .child(ui::section_title("书架"))
+                .child(ui::muted_text(format!("{count} 本"))),
         )
         .child(dynamic(move || {
             let columns = columns.get();
@@ -198,11 +162,11 @@ fn card<F: Fn() -> f32 + 'static>(
                 .p(space::S2)
                 .items_center()
                 .justify_center()
-                .rounded(radius::KEY)
+                .rounded(radius::MICRO)
                 .border(stroke::HAIRLINE)
-                .border_color(ui::hairline)
-                .bg(color::background)
-                .hover(|s| s.bg(color::muted).border_color(color::foreground))
+                .border_color(AdaptiveColor::TRANSPARENT)
+                .bg(color::secondary)
+                .hover(|s| s.bg(color::muted).border_color(color::border))
                 .active(|s| s.opacity(0.8))
                 .focus_visible(|s| s.outline(stroke::FOCUS).outline_color(color::ring))
                 .on_press({
@@ -215,7 +179,7 @@ fn card<F: Fn() -> f32 + 'static>(
                         .h(px(176.))
                         .object_fit(nsh_core::ResizeMode::Contain)
                         .into_element(),
-                    None => ui::cover_placeholder(108., 150., Some(book.format)).into_element(),
+                    None => ui::cover_placeholder(108., 150.).into_element(),
                 }),
         )
         .child(
@@ -276,8 +240,8 @@ fn table(app: Rc<State>, books: Vec<Book>) -> impl IntoElement {
                     .items_center()
                     .h(px(38.))
                     .bg(color::card)
-                    .border_b(stroke::BORDER)
-                    .border_color(color::foreground)
+                    .border_b(stroke::HAIRLINE)
+                    .border_color(ui::hairline)
                     .children(
                         ["封面", "书名", "作者", "出版年份"]
                             .into_iter()
@@ -285,7 +249,7 @@ fn table(app: Rc<State>, books: Vec<Book>) -> impl IntoElement {
                             .enumerate()
                             .map(|(index, (title, width))| column_header(index, title, width)),
                     )
-                    .child(ui::mono_label("格式").px(space::S3)),
+                    .child(ui::muted_text("格式").px(space::S3)),
             )
             .child(scroll().flex_1().child(
                 nsh_core::prelude::view().children(books.iter().map(|book| row(app.clone(), book))),
@@ -302,7 +266,7 @@ fn column_header(index: usize, title: &'static str, width: Signal<f32>) -> impl 
         .h_full()
         .flex_row()
         .items_center()
-        .child(ui::mono_label(title).px(space::S3).flex_1())
+        .child(ui::muted_text(title).px(space::S3).flex_1())
         .child(
             state_transition(nsh_core::prelude::view())
                 .test_id(&format!("resize-column-{index}"))
@@ -346,7 +310,7 @@ fn row(app: Rc<State>, book: &Book) -> impl IntoElement + use<> {
         .border_b(stroke::HAIRLINE)
         .border_color(ui::hairline)
         .bg(color::background)
-        .hover(|s| s.bg(color::card))
+        .hover(|s| s.bg(color::secondary))
         .on_context_menu(move |e: &nsh_core::ContextMenuEvent| {
             menu(row_app.clone(), id, Some(e.page_position))
         })
@@ -371,7 +335,7 @@ fn row(app: Rc<State>, book: &Book) -> impl IntoElement + use<> {
                                 .object_fit(nsh_core::ResizeMode::Contain),
                         )
                         .into_element(),
-                    None => ui::cover_placeholder(34., 44., None).into_element(),
+                    None => ui::cover_placeholder(34., 44.).into_element(),
                 }),
         )
         .child(

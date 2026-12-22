@@ -1,15 +1,17 @@
 mod bookmarks;
+mod empty;
 
 pub use bookmarks::bookmark_list;
 use ely_nsh_base::{
-    BadgeVariant, ButtonVariant, IconButtonVariant, IconGlyph, IconVariant, Size as ElySize,
+    ButtonVariant, IconGlyph, IconVariant, Size as ElySize,
     motion::{animate, duration, state_transition},
     tokens::{
         color, font, icon as icon_tokens, motion, radius, size, space, stroke, text as type_scale,
     },
 };
+pub use empty::{empty_message, import_button, open_book};
 use nsh_core::{
-    AccessibilityState, PointerEvents, SvgPaint, TransformKind,
+    AccessibilityState, SvgPaint, TransformKind,
     canvas::{LineCap, LineJoin},
     element::ImageSrc,
     prelude::*,
@@ -22,12 +24,25 @@ const CJK_HEADING_SIZE: Points = px(15.);
 const CJK_HEADING_LINE: Points = px(21.);
 const CJK_BODY_LINE: Points = px(22.);
 const CJK_MUTED_LINE: Points = px(17.);
-const TAB_HEIGHT: Points = px(34.);
 const TOOLBAR_HEIGHT: Points = px(44.);
 const SIDE_PANEL_WIDTH: Points = px(316.);
 
 pub fn hairline() -> AdaptiveColor {
-    color::border().opacity(0.28)
+    nsh_base::theme().color("divider").expect("divider")
+}
+
+pub fn tab_strip() -> AdaptiveColor {
+    nsh_base::theme().color("tab-strip").expect("tab-strip")
+}
+
+fn selected_fill() -> AdaptiveColor {
+    nsh_base::theme().color("selected").expect("selected")
+}
+
+pub fn section_title(title: &'static str) -> Text {
+    heading_text(title)
+        .line_height(type_scale::TITLE.line_height)
+        .role(AccessibilityRole::Header)
 }
 
 pub fn title_text(value: impl IntoReactive<SharedString>) -> Text {
@@ -79,16 +94,6 @@ pub fn mono_muted(value: impl IntoReactive<SharedString>) -> Text {
     mono_label(value).text_color(color::muted_foreground)
 }
 
-pub fn micro_label(value: impl IntoReactive<SharedString>) -> Text {
-    text(value)
-        .font_family(type_scale::MICRO.font)
-        .font_weight(FontWeight(type_scale::MICRO.weight))
-        .text_size(type_scale::MICRO.size)
-        .line_height(type_scale::MICRO.line_height)
-        .uppercase()
-        .text_color(color::muted_foreground)
-}
-
 pub fn accent_button(
     id: &str,
     title: impl Into<SharedString>,
@@ -102,20 +107,43 @@ pub fn accent_button(
         .on_press(on_press)
 }
 
-pub fn translate_button(on_press: impl Fn() + 'static) -> ely_nsh_base::ButtonElement {
-    ely_nsh_base::button()
+pub fn translate_button(on_press: impl Fn() + 'static) -> nsh_base::ButtonElement {
+    state_transition(nsh_base::button())
         .test_id("translate-selection")
-        .label("翻译")
-        .variant(ButtonVariant::Primary)
-        .size(ElySize::Small)
-        .border_color(color::accent_foreground)
+        .accessibility_label(Some("翻译".into()))
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .shadow_sm()
+        .border(stroke::HAIRLINE)
+        .border_color(color::border)
+        .bg(color::popover)
+        .text_color(color::popover_foreground)
         .hover(|s| {
-            s.bg(color::accent)
-                .border_color(color::accent)
-                .text_color(color::accent_foreground)
+            s.bg(|| {
+                nsh_base::theme()
+                    .color("action-hover")
+                    .expect("action-hover")
+            })
+            .border_color(|| color::accent().opacity(0.45))
+            .text_color(color::accent)
         })
-        .active(|s| s.border_color(color::accent_foreground))
+        .active(|s| {
+            s.bg(selected_fill)
+                .border_color(color::accent)
+                .text_color(color::accent)
+        })
+        .focus_visible(|s| s.outline(stroke::FOCUS).outline_color(color::ring))
         .on_press(on_press)
+        .child(
+            text("翻译")
+                .font_family(font::GROTESK)
+                .font_weight(FontWeight::MEDIUM)
+                .text_size(CJK_TITLE_SIZE)
+                .line_height(CJK_TITLE_LINE),
+        )
 }
 
 pub fn outline_button(
@@ -132,14 +160,11 @@ pub fn outline_button(
 }
 
 pub fn format_badge(format: Format) -> impl IntoElement {
-    let variant = match format {
-        Format::Pdf => BadgeVariant::Ink,
-        Format::Epub => BadgeVariant::Outline,
-    };
-    ely_nsh_base::badge()
-        .label(format.extension().to_uppercase())
-        .variant(variant)
-        .size(ElySize::Large)
+    mono_muted(format.extension().to_uppercase())
+        .px(space::S1)
+        .rounded(radius::MICRO)
+        .bg(color::secondary)
+        .line_height(type_scale::INPUT.line_height)
 }
 
 pub fn readout_pill(id: &str, value: impl IntoReactive<SharedString>) -> View {
@@ -155,7 +180,7 @@ pub fn readout_pill(id: &str, value: impl IntoReactive<SharedString>) -> View {
         .child(mono_label(value).test_id(id))
 }
 
-pub fn tooltip_bubble(title: SharedString) -> nsh_base::TooltipElement {
+pub fn tooltip_bubble(title: impl IntoReactive<SharedString>) -> nsh_base::TooltipElement {
     let Easing::Bezier(x1, y1, x2, y2) = motion::OUT else {
         unreachable!()
     };
@@ -173,7 +198,7 @@ pub fn tooltip_bubble(title: SharedString) -> nsh_base::TooltipElement {
                 .py(space::S1)
                 .rounded(radius::KEY)
                 .border(stroke::HAIRLINE)
-                .border_color(color::foreground)
+                .border_color(color::inverse_line)
                 .bg(color::inverse)
                 .text_color(color::inverse_foreground),
         )
@@ -239,14 +264,14 @@ pub fn glyph_view(glyph: impl Fn() -> Glyph + 'static, side: f32) -> impl IntoEl
 
 pub fn tool_button(
     id: &str,
-    title: impl Into<SharedString>,
+    title: impl IntoReactive<SharedString>,
     glyph: impl Fn() -> Glyph + 'static,
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
-    let title = title.into();
-    let base = state_transition(nsh_base::button())
+    let title = title.into_reactive();
+    state_transition(nsh_base::button())
         .test_id(id)
-        .accessibility_label(Some(title.clone()))
+        .accessibility_label(title.clone().map(Some))
         .size(size::CONTROL)
         .items_center()
         .justify_center()
@@ -254,19 +279,11 @@ pub fn tool_button(
         .border(stroke::HAIRLINE)
         .border_color(AdaptiveColor::TRANSPARENT)
         .bg(AdaptiveColor::TRANSPARENT)
-        .text_color(color::foreground)
-        .hover(|s| s.bg(color::muted).border_color(color::border))
-        .active(|s| {
-            s.bg(color::primary)
-                .border_color(color::primary)
-                .text_color(color::primary_foreground)
-        })
-        .selected_style(|s| {
-            s.bg(color::primary)
-                .border_color(color::primary)
-                .text_color(color::primary_foreground)
-        })
-        .focus_visible(|s| s.border(stroke::FOCUS).border_color(color::ring))
+        .text_color(color::secondary_foreground)
+        .hover(|s| s.bg(color::muted).text_color(color::foreground))
+        .selected_style(|s| s.bg(selected_fill).text_color(color::accent))
+        .active(|s| s.bg(color::border).text_color(color::foreground))
+        .focus_visible(|s| s.outline(stroke::FOCUS).outline_color(color::ring))
         .disabled_style(|s| {
             s.bg(AdaptiveColor::TRANSPARENT)
                 .border_color(AdaptiveColor::TRANSPARENT)
@@ -274,58 +291,48 @@ pub fn tool_button(
         })
         .on_press(on_press)
         .tooltip(tooltip_bubble(title))
-        .child(glyph_view(glyph, 16.));
-    base
+        .child(glyph_view(glyph, size::ICON_SMALL.0))
+}
+
+pub fn leading_group() -> View {
+    toolbar_group()
+        .w(size::CONTROL * 2. + space::S1)
+        .flex_shrink_0()
 }
 
 pub fn brand_mark() -> View {
-    view()
-        .flex_row()
-        .items_center()
-        .gap(space::S2)
-        .px(space::S3)
-        .h_full()
-        .border_r(stroke::HAIRLINE)
-        .border_color(hairline)
+    leading_group()
         .child(
-            view()
-                .size(space::S2)
-                .rounded(radius::PILL)
-                .bg(color::accent),
+            canvas(|| {
+                Painter::new()
+                    .fill_style_from_view(SvgPaint::CurrentColor)
+                    .fill_svg(
+                        "M1 2.5Q4 1.5 7.3 3.5V14Q4 12 1 13ZM15 2.5Q12 1.5 8.7 3.5V14Q12 12 15 13Z",
+                    )
+            })
+            .size(size::ICON_SMALL)
+            .flex_shrink_0()
+            .text_color(color::accent)
+            .accessible(false),
         )
         .child(
-            text("READER")
-                .font_family(font::DOT)
-                .font_weight(FontWeight(900))
-                .text_size(px(14.))
-                .line_height(px(16.))
-                .text_color(color::foreground),
+            title_text("Reader")
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate(),
         )
 }
 
-pub fn folder_tab_group(selected: impl Fn() -> bool + Copy + 'static) -> View {
-    let on = animated_value(if untracked(selected) { 1.0 } else { 0.0 });
-    effect(move || {
-        animate(
-            &on,
-            if selected() { 1.0 } else { 0.0 },
-            motion::BASE,
-            motion::OUT,
-        )
-    });
+pub fn tab_group(selected: impl Fn() -> bool + Copy + 'static) -> View {
     state_transition(view())
         .group()
-        .relative()
         .flex_row()
         .items_center()
-        .h(TAB_HEIGHT)
-        .rounded_t(radius::KEY)
-        .border_t(stroke::HAIRLINE)
-        .border_l(stroke::HAIRLINE)
-        .border_r(stroke::HAIRLINE)
+        .h(size::CONTROL)
+        .rounded(|| nsh_base::theme().radius)
+        .border(stroke::HAIRLINE)
         .border_color(move || {
             if selected() {
-                color::foreground()
+                hairline()
             } else {
                 AdaptiveColor::TRANSPARENT
             }
@@ -347,21 +354,9 @@ pub fn folder_tab_group(selected: impl Fn() -> bool + Copy + 'static) -> View {
             })
         })
         .overflow_hidden()
-        .child(
-            view()
-                .absolute()
-                .left(space::S0)
-                .right(space::S0)
-                .top(space::S0)
-                .h(stroke::BORDER)
-                .bg(color::accent)
-                .origin_left()
-                .bind_transform(TransformKind::ScaleX, &on)
-                .pointer_events(PointerEvents::None),
-        )
 }
 
-pub fn folder_tab_button(
+pub fn tab_button(
     id: &str,
     title: impl Into<SharedString>,
     selected: impl Fn() -> bool + Copy + 'static,
@@ -375,6 +370,7 @@ pub fn folder_tab_button(
         .on_press(on_press)
         .h_full()
         .max_w(px(210.))
+        .active(|s| s.bg(color::border))
         .px(space::S3)
         .items_center()
         .justify_center()
@@ -409,8 +405,8 @@ pub fn tab_close_button(
         .justify_center()
         .rounded(radius::KEY)
         .text_color(color::muted_foreground)
-        .hover(|s| s.bg(color::accent).text_color(color::accent_foreground))
-        .active(|s| s.bg(color::primary).text_color(color::primary_foreground))
+        .hover(|s| s.bg(color::muted).text_color(color::foreground))
+        .active(|s| s.bg(color::border).text_color(color::foreground))
         .focus_visible(|s| {
             s.opacity(1.)
                 .border(stroke::FOCUS)
@@ -435,7 +431,7 @@ pub fn toolbar_strip() -> View {
         .h(TOOLBAR_HEIGHT)
         .px(space::S3)
         .border_b(stroke::HAIRLINE)
-        .border_color(color::foreground)
+        .border_color(hairline)
         .bg(color::card)
 }
 
@@ -449,6 +445,87 @@ pub fn toolbar_divider() -> impl IntoElement {
         .my(space::S2)
 }
 
+pub fn notice(
+    message: impl Fn() -> SharedString + Copy + 'static,
+    warning: impl Fn() -> bool + Copy + 'static,
+    dismiss: impl Fn() + 'static,
+) -> View {
+    let offset = animated_value(0.);
+    if !reduce_motion() {
+        offset.keyframes(
+            [Keyframe::new(-space::S3.0), Keyframe::new(0.)],
+            KeyframeTiming::new(motion::BASE).easing(motion::OUT),
+        );
+    }
+    view()
+        .test_id("app-status")
+        .accessible(true)
+        .role(AccessibilityRole::Alert)
+        .label(message)
+        .flex_row()
+        .items_center()
+        .gap(space::S3)
+        .pl(space::S4)
+        .pr(space::S3)
+        .py(space::S2)
+        .bg(color::popover)
+        .border_t(stroke::HAIRLINE)
+        .border_color(hairline)
+        .bind_translate_y(&offset)
+        .child(
+            view()
+                .text_color(move || {
+                    if warning() {
+                        color::destructive()
+                    } else {
+                        color::muted_foreground()
+                    }
+                })
+                .child(glyph_view(
+                    move || {
+                        Glyph::Ely(if warning() {
+                            IconGlyph::Alert
+                        } else {
+                            IconGlyph::File
+                        })
+                    },
+                    size::ICON_SMALL.0,
+                )),
+        )
+        .child(body_text(message).flex_1())
+        .child(tool_button(
+            "dismiss-status",
+            "关闭",
+            || Glyph::Ely(IconGlyph::Close),
+            dismiss,
+        ))
+}
+
+pub fn panel_header(title: &'static str, close_id: &str, on_close: impl Fn() + 'static) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap(space::S2)
+        .h(size::PANEL_HEADER)
+        .pl(space::S4)
+        .pr(space::S2)
+        .border_b(stroke::HAIRLINE)
+        .border_color(hairline)
+        .bg(color::card)
+        .child(
+            title_text(title)
+                .font_weight(FontWeight::SEMIBOLD)
+                .flex_1()
+                .role(AccessibilityRole::Header),
+        )
+        .child(tool_button(
+            close_id,
+            "关闭",
+            || Glyph::Ely(IconGlyph::Close),
+            on_close,
+        ))
+}
+
 pub fn side_panel(
     id: &str,
     title: &'static str,
@@ -457,103 +534,33 @@ pub fn side_panel(
     on_close: impl Fn() + 'static,
     body: impl IntoElement,
 ) -> View {
-    let header = view()
-        .flex_row()
-        .items_center()
-        .gap(space::S2)
-        .h(size::PANEL_HEADER)
-        .pl(space::S4)
-        .pr(space::S2)
-        .border_b(stroke::BORDER)
-        .border_color(color::foreground)
-        .bg(color::card)
-        .child(view().w(stroke::FOCUS).h(space::S4).bg(color::accent))
-        .child(
-            title_text(title)
-                .font_weight(FontWeight::SEMIBOLD)
-                .flex_1()
-                .role(AccessibilityRole::Header),
-        )
-        .child(
-            ely_nsh_base::icon_button()
-                .test_id(close_id)
-                .glyph(IconGlyph::Close)
-                .label("关闭")
-                .variant(IconButtonVariant::Quiet)
-                .size(ElySize::Small)
-                .on_press(on_close),
-        );
     view()
         .test_id(id)
         .w(SIDE_PANEL_WIDTH)
         .flex_shrink_0()
         .h_full()
         .bg(color::card)
-        .border_color(color::foreground)
-        .when(right_border, |v| v.border_r(stroke::BORDER))
-        .when(!right_border, |v| v.border_l(stroke::BORDER))
-        .child(header)
+        .border_color(hairline)
+        .when(right_border, |v| v.border_r(stroke::HAIRLINE))
+        .when(!right_border, |v| v.border_l(stroke::HAIRLINE))
+        .child(panel_header(title, close_id, on_close))
         .child(view().flex_1().min_h(px(0.)).child(body))
 }
 
-fn corner_bracket(top: bool, left: bool, near: &AnimatedValue) -> View {
-    let (dx, dy) = (
-        if left { -space::S2.0 } else { space::S2.0 },
-        if top { -space::S2.0 } else { space::S2.0 },
-    );
-    let base = view()
-        .absolute()
-        .size(space::S3)
-        .pointer_events(PointerEvents::None);
-    let base = if top {
-        base.top(-stroke::BORDER).border_t(stroke::BORDER)
-    } else {
-        base.bottom(-stroke::BORDER).border_b(stroke::BORDER)
-    };
-    let base = if left {
-        base.left(-stroke::BORDER).border_l(stroke::BORDER)
-    } else {
-        base.right(-stroke::BORDER).border_r(stroke::BORDER)
-    };
-    base.border_color(color::accent)
-        .bind_opacity(near)
-        .bind_transform(
-            TransformKind::TranslateX,
-            &near.interpolate(&[0.0, 1.0], &[dx, 0.0]),
-        )
-        .bind_transform(
-            TransformKind::TranslateY,
-            &near.interpolate(&[0.0, 1.0], &[dy, 0.0]),
-        )
-}
-
 pub fn book_card_frame(width: impl Fn() -> f32 + 'static) -> View {
-    let near = animated_value(0.0);
-    view()
-        .relative()
+    state_transition(view())
         .w(move || px(width()))
         .flex_shrink_0()
         .p(space::S3)
         .gap(space::S2)
-        .rounded(radius::MICRO)
+        .rounded(move || nsh_base::theme().radius)
         .border(stroke::HAIRLINE)
-        .border_color(color::foreground)
+        .border_color(hairline)
         .bg(color::card)
-        .on_mouse_enter({
-            let near = near.clone();
-            move |_: &MouseEvent| animate(&near, 1.0, motion::BASE, motion::OUT)
-        })
-        .on_mouse_leave({
-            let near = near.clone();
-            move |_: &MouseEvent| animate(&near, 0.0, motion::BASE, motion::OUT)
-        })
-        .child(corner_bracket(true, true, &near))
-        .child(corner_bracket(true, false, &near))
-        .child(corner_bracket(false, true, &near))
-        .child(corner_bracket(false, false, &near))
+        .hover(|s| s.border_color(color::input))
 }
 
-pub fn cover_placeholder(width: f32, height: f32, format: Option<Format>) -> View {
+pub fn cover_placeholder(width: f32, height: f32) -> View {
     let compact = width < 56.;
     let spine = (width / 7.).max(4.);
     view()
@@ -562,10 +569,8 @@ pub fn cover_placeholder(width: f32, height: f32, format: Option<Format>) -> Vie
         .h(px(height))
         .items_center()
         .justify_center()
-        .rounded(radius::KEY)
-        .border(stroke::HAIRLINE)
-        .border_color(color::foreground)
-        .bg(color::card)
+        .rounded(radius::MICRO)
+        .bg(color::muted)
         .overflow_hidden()
         .child(
             view()
@@ -574,36 +579,8 @@ pub fn cover_placeholder(width: f32, height: f32, format: Option<Format>) -> Vie
                 .top_0()
                 .bottom_0()
                 .w(stroke::HAIRLINE)
-                .bg(hairline),
+                .bg(color::input),
         )
-        .when(!compact, |v| {
-            v.child(
-                view()
-                    .absolute()
-                    .left(px(spine + 6.))
-                    .right(space::S2)
-                    .top(space::S3)
-                    .h(stroke::HAIRLINE)
-                    .bg(hairline),
-            )
-            .child(
-                view()
-                    .absolute()
-                    .left(px(spine + 6.))
-                    .bottom(space::S2)
-                    .size(px(5.))
-                    .rounded(radius::PILL)
-                    .bg(color::accent),
-            )
-            .when_some(format, |v, fmt| {
-                v.child(
-                    micro_label(fmt.extension().to_uppercase())
-                        .absolute()
-                        .right(space::S2)
-                        .bottom(space::S2),
-                )
-            })
-        })
         .child(
             view()
                 .pl(px(spine / 2.))
