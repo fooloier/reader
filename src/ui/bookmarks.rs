@@ -1,6 +1,6 @@
 use ely_nsh_base::{
     motion::{animate, state_transition},
-    tokens::{color, motion, size, space, stroke, text as type_scale},
+    tokens::{color, font, motion, radius, size, space, stroke, text as type_scale},
 };
 use nsh_core::{PointerEvents, TransformKind, prelude::*};
 use std::{cell::Cell, rc::Rc};
@@ -62,12 +62,21 @@ pub fn bookmark_list(
             .min_h(size::CONTROL_SMALL)
             .pl(space::S3 * (1 + depth.min(6)) as f32)
             .pr(space::S2)
+            .rounded(radius::MICRO)
+            .bg(move || {
+                if selected() {
+                    super::selected_fill()
+                } else {
+                    AdaptiveColor::TRANSPARENT
+                }
+            })
             .hover(|s| s.bg(color::muted))
-            .focus_visible(|s| s.bg(color::muted))
+            .active(|s| s.bg(color::border))
+            .focus_visible(|s| s.outline(stroke::FOCUS).outline_color(color::ring))
             .child(
                 text(label)
                     .flex_1()
-                    .font_family(type_scale::BODY.font)
+                    .font_family(font::GROTESK)
                     .font_weight(FontWeight(type_scale::BODY.weight))
                     .text_size(type_scale::BODY.size)
                     .line_height(type_scale::BODY.line_height)
@@ -88,17 +97,16 @@ pub fn bookmark_list(
             .p(space::S4)
             .gap(space::S2)
             .child(
-                super::micro_label(title)
-                    .text_color(color::foreground)
+                super::muted_text(title)
                     .pb(space::S1)
-                    .border_b(stroke::BORDER)
-                    .border_color(color::foreground),
+                    .border_b(stroke::HAIRLINE)
+                    .border_color(super::hairline),
             )
             .child(
                 view()
                     .relative()
                     .border_l(stroke::HAIRLINE)
-                    .border_color(color::border)
+                    .border_color(super::hairline)
                     .children(rows)
                     .child(
                         view()

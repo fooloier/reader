@@ -5,7 +5,7 @@ use crate::{
 };
 use anyhow::Result;
 use ely_nsh_base::{
-    BannerVariant, IconGlyph, Size as ElySize, SpinnerVariant, StatusBarVariant,
+    IconGlyph, Size as ElySize, SpinnerVariant, StatusBarVariant,
     tokens::{color, space, stroke},
 };
 use nsh_core::{
@@ -53,15 +53,13 @@ impl Component for ReaderApp {
     type Props = ();
     type Event = NoEvent;
     fn view(_: (), _: Scope<NoEvent>) -> impl IntoElement {
-        if nsh_base::theme().color("ely-disabled").is_none() {
-            set_tokens(
-                ely_nsh_base::theme::tokens("orthographic").expect("ELY Orthographic theme"),
-            );
+        if nsh_base::theme().color("tab-strip").is_none() {
+            set_tokens(crate::reader_tokens());
         }
         let mut attributes = nsh_core::desktop::WindowAttributes::default();
         attributes.close_on_press = Some(false);
         attributes.min_size = Some(Some(Size::new(px(680.), px(480.))));
-        let ready = computed(|| nsh_base::theme().color("ely-disabled").is_some());
+        let ready = computed(|| nsh_base::theme().color("tab-strip").is_some());
         desktop::window()
             .id("reader")
             .title("Reader 阅读器")
@@ -532,24 +530,23 @@ fn content(app: Rc<State>) -> impl IntoElement {
             view()
                 .flex_row()
                 .flex_shrink_0()
-                .items_end()
+                .items_center()
                 .h(px(42.))
-                .bg(color::background)
-                .border_b(stroke::BORDER)
-                .border_color(color::foreground)
-                .child(ui::brand_mark())
+                .bg(ui::tab_strip)
+                .child(ui::brand_mark().ml(space::S3).mr(space::S2))
+                .child(ui::toolbar_divider())
                 .child(
                     scroll().horizontal().flex_1().h_full().child(
                         nsh_base::tabs()
                             .orientation(Some(nsh_core::geometry::Axis::Horizontal))
                             .flex_row()
-                            .items_end()
+                            .items_center()
                             .h_full()
                             .gap(space::S1)
                             .px(space::S2)
                             .test_id("book-tabs")
-                            .child(ui::folder_tab_group(move || active.get().is_none()).child(
-                                ui::folder_tab_button(
+                            .child(ui::tab_group(move || active.get().is_none()).child(
+                                ui::tab_button(
                                     "shelf-tab",
                                     "书架",
                                     move || active.get().is_none(),
@@ -568,9 +565,9 @@ fn content(app: Rc<State>) -> impl IntoElement {
                                             let close_title = format!("关闭《{title}》");
                                             let app = app.clone();
                                             let is_active = move || active.get() == Some(id);
-                                            ui::folder_tab_group(is_active)
+                                            ui::tab_group(is_active)
                                                 .child(
-                                                    ui::folder_tab_button(
+                                                    ui::tab_button(
                                                         &format!("tab-{}", id.0),
                                                         title,
                                                         is_active,
@@ -648,26 +645,22 @@ fn content(app: Rc<State>) -> impl IntoElement {
                     }
                 })),
         )
-        .child(when(move || status.get().is_some(), {
-            let app = app.clone();
+        .child(when(
+            move || status.get().is_some(),
             move || {
-                view().test_id("app-status").child(
-                    ely_nsh_base::banner()
-                        .message(move || {
-                            SharedString::from(status.get().map(|(_, msg)| msg).unwrap_or_default())
+                ui::notice(
+                    move || {
+                        status.with(|s| {
+                            s.as_ref()
+                                .map(|(_, msg)| SharedString::from(msg.clone()))
+                                .unwrap_or_default()
                         })
-                        .dismiss("关闭")
-                        .variant(move || match status.get() {
-                            Some((StatusTone::Warning, _)) => BannerVariant::Warning,
-                            _ => BannerVariant::Info,
-                        })
-                        .on_dismiss({
-                            let app = app.clone();
-                            move || app.status.set(None)
-                        }),
+                    },
+                    move || status.with(|s| matches!(s, Some((StatusTone::Warning, _)))),
+                    move || status.set(None),
                 )
-            }
-        }))
+            },
+        ))
         .child(status_bar(app.clone()))
         .child(when(saving, || {
             view()
@@ -832,9 +825,13 @@ fn toolbar(app: Rc<State>) -> impl IntoElement {
     let busy = app.busy;
     let panel = app.panel;
     let preferences = app.settings;
+    let theme_target = computed(move || match preferences.with(|s| s.appearance) {
+        Appearance::Light => ("切换到深色模式", Glyph::Moon),
+        Appearance::Dark => ("切换到浅色模式", Glyph::Sun),
+    });
     ui::toolbar_strip()
         .child(
-            ui::toolbar_group()
+            ui::leading_group()
                 .child(
                     ui::tool_button(
                         "import-files",
@@ -886,14 +883,8 @@ fn toolbar(app: Rc<State>) -> impl IntoElement {
             ui::toolbar_group()
                 .child(ui::tool_button(
                     "theme",
-                    "切换明暗主题",
-                    move || {
-                        if preferences.with(|s| s.appearance) == Appearance::Light {
-                            Glyph::Moon
-                        } else {
-                            Glyph::Sun
-                        }
-                    },
+                    move || theme_target.get().0,
+                    move || theme_target.get().1,
                     {
                         let app = app.clone();
                         move || settings::toggle_theme(&app)
@@ -920,6 +911,8 @@ fn status_bar(app: Rc<State>) -> impl IntoElement {
     ely_nsh_base::status_bar()
         .label("状态栏")
         .variant(StatusBarVariant::Bar)
+        .border_t(stroke::HAIRLINE)
+        .border_color(ui::hairline)
         .message(move || {
             if busy.get() {
                 return SharedString::from("正在导入书籍…");

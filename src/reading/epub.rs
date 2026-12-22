@@ -1,9 +1,6 @@
 use super::{Document, Reading};
 use crate::ui;
-use ely_nsh_base::{
-    EmptyStateVariant,
-    tokens::{color, space},
-};
+use ely_nsh_base::tokens::{color, space};
 use nsh_base::{
     text_view::{PartStyle, TextViewLinkPressEvent, TextViewStyles, text_view},
     theme,
@@ -274,12 +271,7 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
                     }),
             )
             .when(epub.chapters[index].blocks.is_empty(), |view| {
-                view.child(
-                    ely_nsh_base::empty_state()
-                        .variant(EmptyStateVariant::Inline)
-                        .title("空白章节")
-                        .body("本章没有正文，可前往下一章"),
-                )
+                view.child(ui::empty_message("空白章节", "本章没有正文，可前往下一章"))
             });
         super::scroll::vertical(pane.scroll)
             .test_id("epub-scroll")

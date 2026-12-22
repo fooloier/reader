@@ -6,10 +6,7 @@ mod text_layer;
 use super::{Document as BookDocument, Reading};
 use crate::{ui, ui::pdf_colors};
 use anyhow::{Result, ensure};
-use ely_nsh_base::{
-    BannerVariant,
-    tokens::{color, stroke},
-};
+use ely_nsh_base::{BannerVariant, tokens::stroke};
 use nsh_core::{
     PointerEvents,
     element::{ScrollEvent, open_url},
@@ -450,7 +447,7 @@ pub fn pane(reader: Rc<Reading>, book: Arc<BookDocument>) -> impl IntoElement {
     view()
         .flex_1()
         .min_h(px(0.))
-        .bg(color::muted)
+        .bg(|| nsh_base::theme().color("pdf-canvas").expect("pdf-canvas"))
         .on_wheel(move |event: &WheelEvent| {
             if !event.modifiers.ctrl {
                 return;

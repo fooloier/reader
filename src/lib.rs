@@ -7,6 +7,12 @@ mod ui;
 pub use app::ReaderApp;
 use nsh_core::prelude::*;
 
+pub fn reader_tokens() -> nsh_core::element::Tokens {
+    nsh_base::Theme::from_json(include_str!("ui/theme.json"))
+        .expect("Reader theme")
+        .into_tokens()
+}
+
 #[native_module("reader/native")]
 fn native(registry: &mut Registry) {
     #[cfg(target_os = "linux")]

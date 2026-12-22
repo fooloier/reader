@@ -1,7 +1,7 @@
 use crate::ui;
 use ely_nsh_base::{
-    BadgeVariant, CalloutVariant, IconButtonVariant, IconGlyph, Size as ElySize, SpinnerVariant,
-    tokens::{color, radius, size, space, stroke},
+    CalloutVariant, IconGlyph, Size as ElySize, SpinnerVariant,
+    tokens::{color, size, space, stroke},
 };
 use nsh_core::prelude::*;
 use reader_runtime::translation::TranslationService;
@@ -190,6 +190,8 @@ impl Translation {
                         .absolute()
                         .left(px(x))
                         .top(px(y))
+                        .w(px(width))
+                        .h(px(height))
                         .child(ui::translate_button(move || translator.translate()))
                         .into_element(),
                 );
@@ -202,11 +204,13 @@ impl Translation {
                 Size::new(px(width), px(height)),
             )));
             let close = translator.clone();
-            let (badge_label, badge_variant) = match &state {
-                ResultState::NoBody => ("待选择", BadgeVariant::Outline),
-                ResultState::Loading => ("翻译中", BadgeVariant::Live),
-                ResultState::Ready(_) => ("就绪", BadgeVariant::Outline),
-                ResultState::Failed(_) => ("错误", BadgeVariant::Accent),
+            let status = match &state {
+                ResultState::NoBody => Some(ui::muted_text("待选择")),
+                ResultState::Loading => Some(ui::muted_text("翻译中")),
+                ResultState::Ready(_) => None,
+                ResultState::Failed(_) => {
+                    Some(ui::muted_text("错误").text_color(color::destructive))
+                }
                 ResultState::Closed => unreachable!(),
             };
             let body = match state {
@@ -220,14 +224,12 @@ impl Translation {
                     .flex_1()
                     .items_center()
                     .justify_center()
-                    .gap(space::S3)
                     .child(
                         ely_nsh_base::spinner()
                             .label("正在翻译")
                             .variant(SpinnerVariant::Bars)
                             .size(ElySize::Default),
                     )
-                    .child(ui::mono_muted("正在翻译…"))
                     .into_element(),
                 ResultState::Failed(error) => {
                     let translator = translator.clone();
@@ -309,10 +311,10 @@ impl Translation {
                     .top(px(y))
                     .w(px(width))
                     .h(px(height))
-                    .rounded(radius::MICRO)
+                    .rounded(|| nsh_base::theme().radius)
                     .border(stroke::BORDER)
-                    .border_color(color::foreground)
-                    .bg(color::card)
+                    .border_color(color::border)
+                    .bg(color::popover)
                     .overflow_hidden()
                     .test_id("translation-panel")
                     .child(
@@ -323,29 +325,20 @@ impl Translation {
                             .h(size::PANEL_HEADER)
                             .pl(space::S3)
                             .pr(space::S2)
-                            .border_b(stroke::BORDER)
-                            .border_color(color::foreground)
-                            .child(view().w(stroke::FOCUS).h(space::S4).bg(color::accent))
+                            .border_b(stroke::HAIRLINE)
+                            .border_color(color::border)
                             .child(
                                 ui::title_text("译文")
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .flex_1(),
                             )
-                            .child(
-                                ely_nsh_base::badge()
-                                    .label(badge_label)
-                                    .variant(badge_variant)
-                                    .size(ElySize::Small),
-                            )
-                            .child(
-                                ely_nsh_base::icon_button()
-                                    .test_id("close-translation")
-                                    .glyph(IconGlyph::Close)
-                                    .label("关闭")
-                                    .variant(IconButtonVariant::Quiet)
-                                    .size(ElySize::Small)
-                                    .on_press(move || close.dismiss()),
-                            ),
+                            .children(status)
+                            .child(ui::tool_button(
+                                "close-translation",
+                                "关闭",
+                                || ui::Glyph::Ely(IconGlyph::Close),
+                                move || close.dismiss(),
+                            )),
                     )
                     .child(view().flex_1().min_h(px(0.)).p(space::S3).child(body))
                     .into_element(),

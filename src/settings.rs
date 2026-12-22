@@ -4,9 +4,9 @@ use crate::{
     ui,
 };
 use ely_nsh_base::{
-    HeadingVariant, IconButtonVariant, IconGlyph, NumberFieldVariant, NumberRange,
-    SegmentedControlVariant, SelectItem, Size as ElySize, StatusDotVariant,
-    tokens::{color, size, space, stroke},
+    NumberFieldVariant, NumberRange, SegmentedControlVariant, SelectItem, Size as ElySize,
+    StatusDotVariant,
+    tokens::{color, space, stroke},
 };
 use nsh_core::prelude::*;
 use reader_core::{Appearance, EpubSettings, Format, PdfSettings};
@@ -23,32 +23,7 @@ pub fn toggle_theme(app: &Rc<State>) {
 
 pub fn shelf_sheet(app: Rc<State>) -> impl IntoElement {
     let panel = app.panel;
-    let header = view()
-        .flex_row()
-        .items_center()
-        .gap(space::S2)
-        .h(size::PANEL_HEADER)
-        .pl(space::S4)
-        .pr(space::S2)
-        .border_b(stroke::BORDER)
-        .border_color(color::foreground)
-        .bg(color::card)
-        .child(view().w(stroke::FOCUS).h(space::S4).bg(color::accent))
-        .child(
-            ui::title_text("设置")
-                .font_weight(FontWeight::SEMIBOLD)
-                .flex_1()
-                .role(AccessibilityRole::Header),
-        )
-        .child(
-            ely_nsh_base::icon_button()
-                .test_id("close-settings")
-                .glyph(IconGlyph::Close)
-                .label("关闭")
-                .variant(IconButtonVariant::Quiet)
-                .size(ElySize::Small)
-                .on_press(move || panel.set(None)),
-        );
+    let header = ui::panel_header("设置", "close-settings", move || panel.set(None));
     nsh_base::sheet()
         .side(Placement::Right)
         .accessibility_label("设置")
@@ -62,8 +37,8 @@ pub fn shelf_sheet(app: Rc<State>) -> impl IntoElement {
             s.w(px(332.))
                 .h_full()
                 .bg(color::card)
-                .border_l(stroke::BORDER)
-                .border_color(color::foreground)
+                .border_l(stroke::HAIRLINE)
+                .border_color(ui::hairline)
         })
         .backdrop_style(|s| s.bg(|| color::inverse().opacity(0.24)))
         .child(header)
@@ -98,7 +73,6 @@ fn body(app: Rc<State>) -> impl IntoElement {
         .filter(|_| format == Some(Format::Epub))
         .map(|r| r.epub_style);
     let pdf = reading.filter(|_| format == Some(Format::Pdf));
-    let cache_index = if format.is_some() { "03" } else { "02" };
     scroll().flex_1().child(
         view()
             .p(space::S4)
@@ -106,12 +80,7 @@ fn body(app: Rc<State>) -> impl IntoElement {
             .child(
                 view()
                     .gap(space::S3)
-                    .child(
-                        ely_nsh_base::heading()
-                            .variant(HeadingVariant::Section)
-                            .index("01")
-                            .text("外观"),
-                    )
+                    .child(ui::section_title("外观"))
                     .child(
                         ely_nsh_base::switch()
                             .test_id("settings-theme")
@@ -134,12 +103,7 @@ fn body(app: Rc<State>) -> impl IntoElement {
             .children(epub.map(|style| {
                 view()
                     .gap(space::S3)
-                    .child(
-                        ely_nsh_base::heading()
-                            .variant(HeadingVariant::Section)
-                            .index("02")
-                            .text("排版"),
-                    )
+                    .child(ui::section_title("排版"))
                     .child(font_select(style))
                     .child(number_stepper(
                         style,
@@ -183,12 +147,7 @@ fn body(app: Rc<State>) -> impl IntoElement {
                 let stepper = pdf_zoom_stepper(reader.clone());
                 view()
                     .gap(space::S3)
-                    .child(
-                        ely_nsh_base::heading()
-                            .variant(HeadingVariant::Section)
-                            .index("02")
-                            .text("PDF 缩放"),
-                    )
+                    .child(ui::section_title("PDF 缩放"))
                     .child(
                         ely_nsh_base::segmented_control()
                             .test_id("pdf-fit-mode")
@@ -215,12 +174,7 @@ fn body(app: Rc<State>) -> impl IntoElement {
             .child(
                 view()
                     .gap(space::S3)
-                    .child(
-                        ely_nsh_base::heading()
-                            .variant(HeadingVariant::Section)
-                            .index(cache_index)
-                            .text("翻译缓存"),
-                    )
+                    .child(ui::section_title("翻译缓存"))
                     .child(
                         ui::outline_button(
                             "clear-translation-cache",
