@@ -1,8 +1,7 @@
 use anyhow::{Context, Result, ensure};
-use directories::BaseDirs;
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    env,
     path::{Path, PathBuf},
 };
 
@@ -16,25 +15,10 @@ pub struct AppPaths {
 
 impl AppPaths {
     pub fn native() -> Result<Self> {
-        let base = BaseDirs::new().context("无法确定用户目录")?;
-        #[cfg(target_os = "linux")]
-        {
-            Self::linux(base.home_dir(), &std::env::vars().collect())
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            Ok(Self {
-                data: base.data_local_dir().join("reader"),
-                config: base.config_dir().join("reader"),
-                cache: base.cache_dir().join("reader"),
-                state: base.data_local_dir().join("reader/state"),
-            })
-        }
-    }
-    pub fn linux(home: &Path, env: &HashMap<String, String>) -> Result<Self> {
+        let home = env::home_dir().context("无法确定用户目录")?;
         ensure!(home.is_absolute(), "用户主目录必须为绝对路径");
         let resolve = |key: &str, fallback: &str| {
-            env.get(key)
+            env::var_os(key)
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
                 .unwrap_or_else(|| home.join(fallback))

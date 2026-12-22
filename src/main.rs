@@ -1,25 +1,18 @@
+use nsh_platform_linux::{
+    AppOptions, AppSource, Root, gtk4::glib::ExitCode, run_app, set_components,
+};
 use reader::ReaderApp;
 
-#[cfg(target_os = "linux")]
-use nsh_platform_linux as platform;
-#[cfg(target_os = "macos")]
-use nsh_platform_macos as platform;
-#[cfg(target_os = "windows")]
-use nsh_platform_windows as platform;
-
 fn main() -> anyhow::Result<()> {
-    #[cfg(target_os = "linux")]
-    {
-        reader::configure_wayland();
-        platform::set_components(reader::configure_text_rendering);
-    }
-    let options = platform::AppOptions {
+    reader::configure_wayland();
+    set_components(reader::configure_text_rendering);
+    let options = AppOptions {
         title: "Reader 阅读器".into(),
         app_id: "dev.reader.Reader".into(),
         size: (1100, 800),
         ..Default::default()
     };
-    let mut root = platform::Root::of::<ReaderApp>().tokens(reader::reader_tokens());
+    let mut root = Root::of::<ReaderApp>().tokens(reader::reader_tokens());
     for asset in ely_nsh_base::assets() {
         let is_font =
             asset.kind == nsh_core::element::AssetKind::Font || asset.uri.ends_with(".woff2");
@@ -30,16 +23,7 @@ fn main() -> anyhow::Result<()> {
             root = root.font(bytes);
         }
     }
-    let result = platform::run_app(platform::AppSource::Rust(root), options);
-    #[cfg(target_os = "linux")]
-    anyhow::ensure!(
-        result == platform::gtk4::glib::ExitCode::SUCCESS,
-        "Reader 退出：{result:?}"
-    );
-    #[cfg(not(target_os = "linux"))]
-    anyhow::ensure!(
-        result == std::process::ExitCode::SUCCESS,
-        "Reader 退出：{result:?}"
-    );
+    let result = run_app(AppSource::Rust(root), options);
+    anyhow::ensure!(result == ExitCode::SUCCESS, "Reader 退出：{result:?}");
     Ok(())
 }

@@ -33,10 +33,6 @@ fn execute(library: &mut Library, c: Value) -> Result<Value> {
     let id = || c["id"].as_i64().map(BookId).context("需要书籍 ID");
     Ok(match c["op"].as_str().context("缺少操作")? {
         "paths" => serde_json::to_value(&library.paths)?,
-        "linux_paths" => serde_json::to_value(AppPaths::linux(
-            std::path::Path::new(c["home"].as_str().context("缺少 home")?),
-            &serde_json::from_value(c["env"].clone())?,
-        )?)?,
         "import" => serde_json::to_value(
             library.import(&serde_json::from_value::<Vec<PathBuf>>(c["paths"].clone())?),
         )?,

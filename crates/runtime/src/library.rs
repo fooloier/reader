@@ -1,6 +1,5 @@
 use crate::{AppPaths, formats};
 use anyhow::{Context, Result, bail, ensure};
-use fs2::FileExt;
 use reader_core::{Book, BookId, Format, Location, Settings, Workspace};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Serialize, de::DeserializeOwned};
@@ -35,7 +34,7 @@ impl Library {
             .read(true)
             .write(true)
             .open(paths.data.join("library.lock"))?;
-        lock.try_lock_exclusive()
+        lock.try_lock()
             .context("书库正在被另一个 Reader 进程使用")?;
         let mut db = Connection::open(paths.data.join("library.sqlite3"))?;
         db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL;
@@ -454,7 +453,6 @@ fn remove_if_exists(path: &Path) -> Result<()> {
     }
 }
 fn sync_directory(path: &Path) -> Result<()> {
-    #[cfg(unix)]
     File::open(path)?.sync_all()?;
     Ok(())
 }

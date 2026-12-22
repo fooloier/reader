@@ -1,3 +1,4 @@
+import json
 import subprocess
 from support import ROOT, RuntimeCase, rust_test_count
 
@@ -14,7 +15,17 @@ class DomainTests(RuntimeCase):
         self.assertEqual(rust_test_count(result.stdout), 2)
 
     def test_absolute_xdg_and_defaults(self):
-        paths = self.command(op="linux_paths", home="/test/home", env={"XDG_DATA_HOME": "/custom/data", "XDG_CONFIG_HOME": "relative", "XDG_CACHE_HOME": "", "XDG_STATE_HOME": "/custom/state"})
-        self.assertEqual(paths, {"data": "/custom/data/reader", "config": "/test/home/.config/reader", "cache": "/test/home/.cache/reader", "state": "/custom/state/reader"})
-        result = self.commands({"op": "linux_paths", "home": "relative", "env": {}})[0]
-        self.assertFalse(result["ok"])
+        self.env.update(XDG_CONFIG_HOME="relative", XDG_CACHE_HOME="")
+        driver = [ROOT / "target/debug/reader-driver", "--native"]
+        result = subprocess.run(driver, input='{"op":"paths"}\n', env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["value"], {
+            "data": str(self.root / "xdg_data_home/reader"),
+            "config": str(self.root / "home/.config/reader"),
+            "cache": str(self.root / "home/.cache/reader"),
+            "state": str(self.root / "xdg_state_home/reader"),
+        })
+        self.env["HOME"] = "relative"
+        result = subprocess.run(driver, input="", env=self.env, text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("用户主目录必须为绝对路径", result.stderr)

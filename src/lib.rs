@@ -15,13 +15,11 @@ pub fn reader_tokens() -> nsh_core::element::Tokens {
 
 #[native_module("reader/native")]
 fn native(registry: &mut Registry) {
-    #[cfg(target_os = "linux")]
     configure_wayland();
     registry.register::<ReaderApp>();
     registry.assets(ely_nsh_base::assets());
 }
 
-#[cfg(target_os = "linux")]
 pub fn configure_wayland() {
     nsh_platform_linux::gtk4::gdk::set_allowed_backends("wayland");
 }

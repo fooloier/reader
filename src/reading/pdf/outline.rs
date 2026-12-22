@@ -167,19 +167,7 @@ pub fn page_links(doc: &Pdf) -> Vec<Vec<PdfLink>> {
     out
 }
 
-/// Whether a `/URI` action may reach the OS URL opener (`NSWorkspace openURL:`
-/// / `ShellExecute`). A PDF is entirely attacker-authored — including the
-/// clickable overlay's position and size — so this is an allowlist: only
-/// `http://` and `https://`, schemes compared case-insensitively per RFC 3986.
-/// Everything else is rejected (`file:` launches local content, `smb:` leaks
-/// NTLM hashes on Windows, `javascript:`/`data:`/app-registered schemes like
-/// `ms-msdt:` run handlers). Whitespace and control characters anywhere are a
-/// rejection, not something to trim: openers strip them, so ` javascript:…`
-/// would otherwise walk past the prefix check.
-///
-/// Deliberately duplicated from `zorite_markdown::syntax::is_safe_external_url`
-/// — five lines is cheaper than the cross-crate dependency the crates rule
-/// forbids. Keep the two in step.
+/// Only HTTP(S) links without whitespace or control characters may reach the system URL opener.
 fn is_safe_external_uri(uri: &str) -> bool {
     !uri.chars().any(|c| c.is_whitespace() || c.is_control())
         && ["http://", "https://"].iter().any(|scheme| {

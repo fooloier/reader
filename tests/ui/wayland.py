@@ -4,7 +4,6 @@ import pathlib
 import select
 import shutil
 import subprocess
-import sys
 import tempfile
 import time
 import unittest
@@ -15,8 +14,6 @@ TOOLS = ("sway", "swaymsg", "grim", "xkbcli", "wl-copy", "wl-paste", "magick", "
 
 
 def check_environment():
-    if not sys.platform.startswith("linux"):
-        raise RuntimeError("桌面测试需要 Linux Wayland")
     missing = [tool for tool in TOOLS if not shutil.which(tool)]
     if missing:
         raise RuntimeError(f"缺少 Wayland 桌面测试工具 {', '.join(missing)}")

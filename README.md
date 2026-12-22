@@ -1,8 +1,8 @@
 # Reader 阅读器
 
-Reader 是一款本地原生的桌面电子书阅读器，支持 **PDF** 与 **EPUB**。它把书籍收纳在统一书架中，支持多标签同时阅读，并自动记住每本书的阅读位置与排版偏好。
+Reader 是一款本地电子书阅读器，仅在 Linux 桌面上运行，可阅读 **PDF** 与 **EPUB**。它把书籍收纳在统一书架中，支持多标签同时阅读，并自动记住每本书的阅读位置与排版偏好。
 
-应用基于 Rust 与 [Longbridge NSH](https://github.com/longbridge/nsh) 构建，提供浅色与深色双主题，覆盖 Linux、macOS 与 Windows 桌面环境。
+应用基于 Rust 与 [Longbridge NSH](https://github.com/longbridge/nsh) 构建，提供浅色与深色双主题。
 
 ## 核心特性
 
@@ -15,20 +15,20 @@ Reader 是一款本地原生的桌面电子书阅读器，支持 **PDF** 与 **E
 
 ## 下载与运行
 
+运行 Reader 需要原生 Wayland 桌面会话和 GTK 4.14 及以上版本。阅读中文书籍建议安装 Noto CJK 等中文字体。
+
 ### 下载预构建版本（Linux amd64）
 
-在仓库的 Releases 页面下载 `reader-linux-amd64.tar.gz`，解压后直接启动：
+预构建版本基于 Ubuntu 24.04 构建。在仓库的 Releases 页面下载 `reader-linux-amd64.tar.gz`，解压后直接启动：
 
 ```sh
 tar -xzf reader-linux-amd64.tar.gz
 ./Reader/Reader
 ```
 
-预构建版本基于 Ubuntu 24.04 构建，需要桌面图形会话（Linux 使用原生 Wayland）与兼容的 GTK 4.14 及以上运行库。阅读中文书籍建议安装 Noto CJK 等中文字体。
-
 ### 从源码运行
 
-需要 Rust 工具链（版本由 [rust-toolchain.toml](rust-toolchain.toml) 指定）和桌面图形环境；Linux 下需额外安装 GTK 4.14+ 及相关开发库。
+安装 [Rust 工具链](rust-toolchain.toml)和 GTK 开发库。Ubuntu 24.04 所需的系统依赖见[构建流程](.github/workflows/build-linux.yml)。
 
 使用 Cargo 运行或构建发布版本：
 
@@ -49,8 +49,6 @@ nsh run
 ```
 
 ## 常用快捷键
-
-Linux 与 Windows 使用 `Ctrl`，macOS 使用 `Cmd`：
 
 | 快捷键 | 操作 |
 | --- | --- |

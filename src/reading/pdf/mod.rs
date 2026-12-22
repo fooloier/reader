@@ -452,9 +452,6 @@ pub fn pane(reader: Rc<Reading>, book: Arc<BookDocument>) -> impl IntoElement {
             if !event.modifiers.ctrl {
                 return;
             }
-            #[cfg(target_os = "windows")]
-            let notches = event.delta.points(px(16.)).y.0 / nsh_core::input::ZOOM_NOTCH.0;
-            #[cfg(not(target_os = "windows"))]
             let notches = match event.delta {
                 WheelDelta::Lines(lines) => lines.y,
                 WheelDelta::Points(_) => return,

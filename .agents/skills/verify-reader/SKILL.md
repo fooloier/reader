@@ -30,7 +30,7 @@ python3 .agents/skills/verify-reader/scripts/verify.py ui
 
 完整回归见[测试入口](../../../tests/README.md)。同一构建已经覆盖的用例无需再跑一次。
 
-UI 模式需要[测试入口](../../../tests/README.md)列出的 Linux 依赖。每个用例在独立的无头 Sway 会话中启动启用 `test-support` 的 Reader，确认窗口使用原生 Wayland。通过虚拟键盘和指针操作正文、工具栏和系统选择器，用 grim 截图。翻译用例使用本地夹具服务。其他平台可启动桌面应用手动核对，并说明实际覆盖范围。
+UI 模式需要[测试入口](../../../tests/README.md)列出的 Linux 依赖。每个用例在独立的无头 Sway 会话中启动启用 `test-support` 的 Reader，确认窗口使用原生 Wayland。通过虚拟键盘和指针操作正文、工具栏和系统选择器，用 grim 截图。翻译用例使用本地夹具服务。
 
 Integration 通过 `reader-driver` 检查真实书库和源文件。需要验证重启恢复时，先从窗口关闭或退出，再通过独立进程检查磁盘，并重新打开窗口核对显示位置。
 

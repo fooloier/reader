@@ -52,25 +52,15 @@ pub fn empty_message(title: &'static str, description: &'static str) -> View {
 }
 
 pub fn import_button(folder: bool, on_press: impl Fn() + 'static) -> nsh_base::ButtonElement {
-    let modifier = if cfg!(target_os = "macos") {
-        "⌘"
-    } else {
-        "Ctrl"
-    };
     let (id, title, icon, shortcut) = if folder {
         (
             "empty-import-folder",
             "导入文件夹…",
             IconGlyph::Folder,
-            format!("{modifier}+Shift+O"),
+            "Ctrl+Shift+O",
         )
     } else {
-        (
-            "empty-import",
-            "导入文件…",
-            IconGlyph::File,
-            format!("{modifier}+O"),
-        )
+        ("empty-import", "导入文件…", IconGlyph::File, "Ctrl+O")
     };
     let button = state_transition(nsh_base::button())
         .test_id(id)

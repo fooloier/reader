@@ -7,6 +7,17 @@ import time
 
 
 class LibraryTests(RuntimeCase):
+    def test_library_lock_is_exclusive_until_exit(self):
+        driver = [ROOT / "target/debug/reader-driver", self.library]
+        with subprocess.Popen(driver, stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=self.env, text=True) as owner:
+            owner.stdin.write('{"op":"paths"}\n')
+            owner.stdin.flush()
+            self.assertTrue(json.loads(owner.stdout.readline())["ok"])
+            other = subprocess.run(driver, input="", env=self.env, text=True, capture_output=True, timeout=10)
+            self.assertNotEqual(other.returncode, 0)
+            self.assertIn("书库正在被另一个 Reader 进程使用", other.stderr)
+        self.assertEqual(self.command(op="books"), [])
+
     def test_addition_and_explicit_open_recency_survives_restart(self):
         ids = []
         sources = []
@@ -70,7 +81,7 @@ class LibraryTests(RuntimeCase):
         (folder / "broken.epub").write_bytes(b"bad zip")
         (folder / "broken.pdf").write_bytes(b"bad pdf")
         (folder / "notes.txt").write_text("unsupported")
-        (folder / "cycle").symlink_to(self.sources, target_is_directory=True)
+        (folder / "cycle").symlink_to(self.sources)
         result = self.command(op="import", paths=[str(self.sources)])
         self.assertEqual(sorted(r["status"] for r in result), ["duplicate", "failed", "failed", "imported", "imported", "skipped", "skipped"])
         books = self.command(op="books")
@@ -226,7 +237,7 @@ class LibraryTests(RuntimeCase):
         epub(self.sources / "book.epub")
         (self.sources / "notes.txt").write_text("not a book")
         link = self.root / "selected"
-        link.symlink_to(self.sources, target_is_directory=True)
+        link.symlink_to(self.sources)
         result = self.command(op="import", paths=[str(link)])
         self.assertEqual(sorted(r["status"] for r in result), ["imported", "skipped"])
         result = self.command(op="import", paths=[str(self.sources / "notes.txt")])

@@ -499,8 +499,6 @@ fn content(app: Rc<State>) -> impl IntoElement {
         move |_| app.quit()
     });
     shortcuts(app.clone());
-    #[cfg(target_os = "macos")]
-    macos_menu(app.clone());
 
     let workspace = app.workspace;
     let active = app.active;
@@ -680,76 +678,6 @@ fn content(app: Rc<State>) -> impl IntoElement {
         }))
 }
 
-#[cfg(target_os = "macos")]
-fn macos_menu(app: Rc<State>) {
-    use nsh_core::{desktop::MenuRole, element::desktop::MenuItem};
-    desktop::set_application_menu(vec![
-        MenuItem::submenu(
-            "Reader",
-            [
-                MenuItem::new("设置…").shortcut("mod+,").on_select({
-                    let app = app.clone();
-                    move || app.toggle_panel(Panel::Settings)
-                }),
-                MenuItem::separator(),
-                MenuItem::role(MenuRole::Quit),
-            ],
-        ),
-        MenuItem::submenu(
-            "文件",
-            [
-                MenuItem::new("导入文件…").shortcut("mod+o").on_select({
-                    let app = app.clone();
-                    move || app.choose_import(false)
-                }),
-                MenuItem::new("导入文件夹…")
-                    .shortcut("mod+shift+o")
-                    .on_select({
-                        let app = app.clone();
-                        move || app.choose_import(true)
-                    }),
-                MenuItem::new("关闭当前标签").shortcut("mod+w").on_select({
-                    let app = app.clone();
-                    move || {
-                        if let Some(id) = app.active.get_untracked() {
-                            app.close(id);
-                        }
-                    }
-                }),
-            ],
-        ),
-        MenuItem::submenu(
-            "编辑",
-            [
-                MenuRole::Undo,
-                MenuRole::Redo,
-                MenuRole::Cut,
-                MenuRole::Copy,
-                MenuRole::Paste,
-                MenuRole::SelectAll,
-            ]
-            .map(MenuItem::role),
-        ),
-        MenuItem::submenu(
-            "显示",
-            [
-                MenuItem::new("切换明暗主题").on_select({
-                    let app = app.clone();
-                    move || settings::toggle_theme(&app)
-                }),
-                MenuItem::role(MenuRole::ToggleFullScreen),
-            ],
-        ),
-        MenuItem::submenu(
-            "窗口",
-            [
-                MenuItem::role(MenuRole::Minimize),
-                MenuItem::role(MenuRole::Zoom),
-            ],
-        ),
-    ]);
-}
-
 fn shortcuts(app: Rc<State>) {
     #[derive(Clone, Copy)]
     enum Command {
@@ -765,17 +693,17 @@ fn shortcuts(app: Rc<State>) {
     }
     use Command::*;
     for (key, command) in [
-        ("mod+o", ImportFiles),
-        ("mod+shift+o", ImportFolder),
-        ("mod+,", Settings),
-        ("mod+w", CloseTab),
+        ("ctrl+o", ImportFiles),
+        ("ctrl+shift+o", ImportFolder),
+        ("ctrl+,", Settings),
+        ("ctrl+w", CloseTab),
         ("escape", Dismiss),
         ("left", Previous),
         ("pageup", Previous),
         ("right", Next),
         ("pagedown", Next),
-        ("mod+shift+t", Translate),
-        ("mod+c", Copy),
+        ("ctrl+shift+t", Translate),
+        ("ctrl+c", Copy),
     ] {
         let app = app.clone();
         on_key(key, move |_| {

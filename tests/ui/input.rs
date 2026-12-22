@@ -1,4 +1,3 @@
-#[cfg(target_os = "linux")]
 fn main() -> anyhow::Result<()> {
     use std::{fs::File, io, os::fd::AsFd, time::Instant};
     use wayland_client::{
@@ -93,6 +92,3 @@ fn main() -> anyhow::Result<()> {
     }
     Ok(())
 }
-
-#[cfg(not(target_os = "linux"))]
-fn main() {}
