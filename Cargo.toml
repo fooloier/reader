@@ -23,10 +23,10 @@ reader-runtime = { path = "crates/runtime" }
 anyhow = "1"
 hayro = "0.9"
 kurbo = "0.13"
-nsh-core = { version = "=0.9.0", features = ["svg"] }
-nsh-base = { version = "=0.9.0", default-features = false, features = ["highlight"] }
-nsh-platform-linux = { version = "=0.9.0", default-features = false, features = ["webp"] }
-ely-nsh-base = { version = "=0.2.2", default-features = false }
+nsh-core = { version = "=0.10.1", features = ["svg"] }
+nsh-base = { version = "=0.10.1", default-features = false, features = ["highlight"] }
+nsh-platform-linux = { version = "=0.10.1", default-features = false, features = ["webp"] }
+ely-nsh-base = { version = "=0.3.4", default-features = false }
 async-channel = "2"
 log = "0.4"
 image.workspace = true

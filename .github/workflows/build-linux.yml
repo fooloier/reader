@@ -35,8 +35,8 @@ jobs:
         run: |
           nsh_archive="$RUNNER_TEMP/nsh-linux-x86_64.tar.gz"
           curl --fail --location --retry 3 --output "$nsh_archive" \
-            https://github.com/longbridge/nsh/releases/download/v0.9.0/nsh-linux-x86_64.tar.gz
-          echo "d6fd87bed647299bafbe81da9b1f5d65a035e4c8af420a237c285cbd632cd200  $nsh_archive" | sha256sum --check
+            https://github.com/longbridge/nsh/releases/download/v0.10.1/nsh-linux-x86_64.tar.gz
+          echo "2db39dbf996459f477d34d7ab95e730ec4af1902965fd0b6cb9ea34bc1a18ed6  $nsh_archive" | sha256sum --check
           tar -xzf "$nsh_archive" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/nsh/bin/nsh" --version
