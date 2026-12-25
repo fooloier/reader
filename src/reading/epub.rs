@@ -1,8 +1,11 @@
-use super::{Document, Reading};
+use super::{
+    Document, Reading,
+    translation::word::{marked_sentence, selected_word},
+};
 use crate::ui;
 use ely_nsh_base::tokens::{color, space};
 use nsh_base::{
-    text_view::{PartStyle, TextViewLinkPressEvent, TextViewStyles, text_view},
+    text_view::{Parser, PartStyle, TextViewLinkPressEvent, TextViewStyles, text_view},
     theme,
 };
 use nsh_core::{
@@ -28,6 +31,8 @@ struct Pane {
     width: Cell<f32>,
     pending: Cell<Option<usize>>,
     release: Cell<Option<Point<Points>>>,
+    pressed_block: Cell<Option<usize>>,
+    plain: Vec<(usize, String)>,
     images: RefCell<HashMap<String, Option<ImageSrc>>>,
 }
 
@@ -85,7 +90,34 @@ impl Pane {
 
     fn invalidate(&self) {
         self.release.set(None);
+        self.pressed_block.set(None);
         self.reader.translation.invalidate();
+    }
+
+    fn word_context(&self, event: &TextSelectionEvent) -> Option<String> {
+        let word = selected_word(&event.text)?;
+        let leading = event.text[..event.text.find(word)?].encode_utf16().count();
+        let start = event.start.map(|i| i as usize + leading);
+        let index = self.pressed_block.get().or_else(|| {
+            let start = start?;
+            self.plain
+                .partition_point(|(base, _)| *base <= start)
+                .checked_sub(1)
+        })?;
+        let (base, text) = self.plain.get(index)?;
+        let mut positions = text.match_indices(word).map(|(i, _)| i);
+        let first = positions.next()?;
+        if self.pressed_block.get().is_some() && positions.next().is_none() {
+            return marked_sentence(text, first, word);
+        }
+        let offset = start?.checked_sub(*base)?;
+        let mut units = 0;
+        let (at, _) = text.char_indices().find(|(_, c)| {
+            let found = units == offset;
+            units += c.len_utf16();
+            found
+        })?;
+        marked_sentence(text, at, word)
     }
 
     fn released(&self, point: Point<Points>) {
@@ -122,6 +154,29 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
         let (initial_epoch, _, jump) = navigation.get_untracked();
         let current = reader.position.get_untracked();
         let anchor = if current.0 == index { current.1 } else { jump };
+        let parser = Parser::new();
+        let gap = 16. * style.paragraph_gap;
+        let mut plain = Vec::new();
+        let mut offset = 0;
+        let documents = epub.chapters[index]
+            .blocks
+            .iter()
+            .map(|block| {
+                let document = parser.markdown(&block.markdown);
+                let text = document.plain_text();
+                if !text.is_empty() && offset > 0 {
+                    offset += if gap >= nsh_core::selection::BLOCK_BREAK.0 {
+                        2
+                    } else {
+                        1
+                    };
+                }
+                let length = text.encode_utf16().count();
+                plain.push((offset, text));
+                offset += length;
+                document
+            })
+            .collect::<Vec<_>>();
         let pane = Rc::new(Pane {
             book: book.clone(),
             chapter: index,
@@ -133,6 +188,8 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
             width: Cell::new(0.),
             pending: Cell::new(Some(anchor)),
             release: Cell::new(None),
+            pressed_block: Cell::new(None),
+            plain,
             images: RefCell::new(HashMap::new()),
         });
         pane.reader.translation.invalidate();
@@ -159,7 +216,7 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
             .w_full()
             .max_w(px(style.width))
             .px(space::S5)
-            .gap(px(16. * style.paragraph_gap))
+            .gap(px(gap))
             .selectable(true)
             .element_ref(&pane.selectable)
             .on_layout({
@@ -182,7 +239,15 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
                             nsh_core::TouchPhase::Start
                                 if !p.reader.translation.covers(point.page) =>
                             {
-                                p.invalidate()
+                                p.invalidate();
+                                let y = p.reader.translation.relative(point.page).y.0
+                                    + p.offset.get()
+                                    - space::S5.0;
+                                let index = p
+                                    .tops
+                                    .borrow()
+                                    .partition_point(|top| top.is_some_and(|top| top <= y));
+                                p.pressed_block.set(index.checked_sub(1));
                             }
                             nsh_core::TouchPhase::End => p.released(point.page),
                             _ => {}
@@ -197,79 +262,70 @@ pub fn pane(reader: Rc<Reading>, book: Arc<Document>) -> impl IntoElement {
             .on_text_selection_change({
                 let p = pane.clone();
                 move |e: &TextSelectionEvent| {
-                    p.reader.translation.update(e.text.clone());
+                    let context = if e.dragging { None } else { p.word_context(e) };
+                    p.reader.translation.update(e.text.clone(), context);
                     if let Some(point) = p.release.get() {
                         p.reader.translation.release(point);
                     }
                 }
             })
-            .children(
-                epub.chapters[index]
-                    .blocks
-                    .iter()
-                    .enumerate()
-                    .map(|(i, block)| {
-                        let p = pane.clone();
-                        let styles = TextViewStyles {
-                            root: Some(PartStyle(
-                                nsh_core::element::StyleRefinement::default()
-                                    .text_size(px(style.size))
-                                    .line_height(px(style.size * style.line_height))
-                                    .text_color(color::foreground)
-                                    .font_family(font.clone().unwrap_or_else(|| {
-                                        theme()
-                                            .font_sans
-                                            .clone()
-                                            .unwrap_or("sans-serif".into())
-                                            .to_string()
-                                    }))
-                                    .into(),
-                            )),
-                            ..Default::default()
-                        };
-                        nsh_core::prelude::view()
-                            .test_id(&format!("epub-block-{i}"))
-                            .flex_shrink_0()
-                            .on_layout({
+            .children(documents.into_iter().enumerate().map(|(i, document)| {
+                let p = pane.clone();
+                let styles = TextViewStyles {
+                    root: Some(PartStyle(
+                        nsh_core::element::StyleRefinement::default()
+                            .text_size(px(style.size))
+                            .line_height(px(style.size * style.line_height))
+                            .text_color(color::foreground)
+                            .font_family(font.clone().unwrap_or_else(|| {
+                                theme()
+                                    .font_sans
+                                    .clone()
+                                    .unwrap_or("sans-serif".into())
+                                    .to_string()
+                            }))
+                            .into(),
+                    )),
+                    ..Default::default()
+                };
+                nsh_core::prelude::view()
+                    .test_id(&format!("epub-block-{i}"))
+                    .flex_shrink_0()
+                    .on_layout({
+                        let p = p.clone();
+                        move |b: &Bounds<Points>| {
+                            let next = b.origin.y.0;
+                            let previous = p.tops.borrow_mut()[i].replace(next);
+                            if previous != Some(next) && p.pending.get() == Some(i) {
+                                p.restore();
+                            }
+                        }
+                    })
+                    .child(
+                        text_view()
+                            .document(Some(document))
+                            .styles(styles)
+                            .context_menu(vec![])
+                            .on_link_press({
                                 let p = p.clone();
-                                move |b: &Bounds<Points>| {
-                                    let next = b.origin.y.0;
-                                    let previous = p.tops.borrow_mut()[i].replace(next);
-                                    if previous != Some(next) && p.pending.get() == Some(i) {
-                                        p.restore();
-                                    }
-                                }
+                                move |event: &TextViewLinkPressEvent| p.navigate(event.url.as_ref())
                             })
-                            .child(
-                                text_view()
-                                    .markdown(Some(SharedString::from(block.markdown.clone())))
-                                    .styles(styles)
-                                    .context_menu(vec![])
-                                    .on_link_press({
-                                        let p = p.clone();
-                                        move |event: &TextViewLinkPressEvent| {
-                                            p.navigate(event.url.as_ref())
-                                        }
-                                    })
-                                    .render_image(
-                                        move |img: &nsh_core::element::InContext<
-                                            nsh_base::text_view::Image,
-                                            nsh_base::text_view::TextViewImageContext,
-                                        >| {
-                                            match p.image(&img.0.src) {
-                                                Some(src) => image(src)
-                                                    .max_w(px(style.width - 48.))
-                                                    .label(SharedString::from(img.0.alt.clone()))
-                                                    .into_element(),
-                                                None => {
-                                                    ui::muted_text(img.0.alt.clone()).into_element()
-                                                }
-                                            }
-                                        },
-                                    ),
-                            )
-                    }),
-            )
+                            .render_image(
+                                move |img: &nsh_core::element::InContext<
+                                    nsh_base::text_view::Image,
+                                    nsh_base::text_view::TextViewImageContext,
+                                >| {
+                                    match p.image(&img.0.src) {
+                                        Some(src) => image(src)
+                                            .max_w(px(style.width - 48.))
+                                            .label(SharedString::from(img.0.alt.clone()))
+                                            .into_element(),
+                                        None => ui::muted_text(img.0.alt.clone()).into_element(),
+                                    }
+                                },
+                            ),
+                    )
+            }))
             .when(epub.chapters[index].blocks.is_empty(), |view| {
                 view.child(ui::empty_message("空白章节", "本章没有正文，可前往下一章"))
             });

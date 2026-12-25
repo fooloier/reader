@@ -307,9 +307,11 @@ impl Pane {
             })
             .await;
             if pane.gesture.get() == gesture
-                && let Ok((raw, body)) = result
+                && let Ok((raw, body, context)) = result
             {
-                pane.reading.translation.release_selection(point, raw, body);
+                pane.reading
+                    .translation
+                    .release_selection(point, raw, body, context);
             }
         });
     }

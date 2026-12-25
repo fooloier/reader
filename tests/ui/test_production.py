@@ -130,14 +130,16 @@ class Desktop(WaylandDesktop):
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                received.put(data["messages"][0]["content"].split("\n\n", 1)[1])
+                source = data["messages"][0]["content"].split("\n\n", 1)[1]
+                received.put(source)
                 status = respond(data["model"]) if respond else 200
                 if status is None:
                     return
                 if status != 200:
                     self.send_error(status)
                     return
-                body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": translation}}]}).encode()
+                result = translation(source) if callable(translation) else translation
+                body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": result}}]}).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -155,6 +157,91 @@ class Desktop(WaylandDesktop):
         self.env["READER_TEST_TRANSLATION_ENDPOINT"] = f"http://127.0.0.1:{server.server_port}"
         self.env["NO_PROXY"] = "127.0.0.1"
         return received
+
+    def test_dictionary_parallel_cache_and_retry(self):
+        ids = self.prepare_books()
+        self.driver({"op": "workspace", "value": {"tabs": [ids["epub"]], "active": ids["epub"]}})
+        release = threading.Event()
+        retry = threading.Event()
+        parallel = threading.Barrier(2, timeout=3)
+
+        def translate(source):
+            if not retry.is_set():
+                parallel.wait()
+            if source == "bold":
+                return "大胆的; 粗体的；大胆的"
+            release.wait(3)
+            return "一些<w>粗体的</w>和斜体的文字。" if retry.is_set() else "无标记的整句"
+
+        received = self.translation_server(translate)
+        self.addCleanup(release.set)
+        self.start("dictionary")
+        self.wait_text("Some bold and italic text.")
+        self.drag(269, 178, 309, 178)
+        self.key("ctrl+c")
+        self.assertEqual(self.clipboard(), "bold")
+        self.assertTrue(received.empty())
+        self.click(340, 200)
+        sentence = "Some <w>bold</w> and italic text."
+        self.assertCountEqual([received.get(timeout=2), received.get(timeout=2)], ["bold", sentence])
+        time.sleep(.25)
+        self.capture("partial")
+        self.click(650, 405)
+        self.assertEqual(self.clipboard(), "大胆的；粗体的")
+        release.set()
+        time.sleep(.25)
+        self.capture("failed")
+        retry.set()
+        self.click(590, 405)
+        self.assertEqual(received.get(timeout=2), sentence)
+        time.sleep(.25)
+        self.capture("ready")
+        self.click(650, 405)
+        self.assertEqual(self.clipboard(), "大胆的；粗体的\n此处译为：粗体的")
+        self.quit()
+        self.start("cache")
+        self.wait_text("Some bold and italic text.")
+        self.drag(269, 178, 309, 178)
+        self.key("ctrl+c")
+        self.assertEqual(self.clipboard(), "bold")
+        self.key("ctrl+shift+t")
+        time.sleep(.25)
+        self.click(650, 405)
+        self.assertEqual(self.clipboard(), "大胆的；粗体的\n此处译为：粗体的")
+        self.assertTrue(received.empty())
+        self.quit()
+
+    def test_dictionary_pdf_same_word_different_sentences(self):
+        def page(i, body):
+            return (body + b"\nBT /F1 24 Tf 40 200 Td (bank of the river.) Tj ET"
+                    b"\nBT /F1 24 Tf 40 140 Td (bank account.) Tj ET")
+
+        ids = self.prepare_books(page)
+        self.driver({"op": "workspace", "value": {"tabs": [ids["pdf"]], "active": ids["pdf"]}})
+
+        def translate(source):
+            if source == "bank":
+                return "银行；河岸"
+            return "<w>河岸</w>。" if "river" in source else "<w>银行</w>账户。"
+
+        received = self.translation_server(translate)
+        self.start("pdf")
+        self.wait_pdf_page(1)
+        self.click(1035, 64)
+        for y, expected, meaning in [(220, ["bank", "<w>bank</w> of the river."], "河岸"),
+                                     (280, ["<w>bank</w> account."], "银行")]:
+            self.drag(342, y, 291, y)
+            self.key("ctrl+c")
+            self.assertEqual(self.clipboard(), "bank")
+            self.key("ctrl+shift+t")
+            self.assertCountEqual([received.get(timeout=2) for _ in expected], expected)
+            time.sleep(.25)
+            self.capture(f"ready-{y}")
+            self.click(640, y + 227)
+            self.assertEqual(self.clipboard(), "银行；河岸\n此处译为：" + meaning)
+            self.key("Escape")
+        self.assertTrue(received.empty())
+        self.quit()
 
     def test_translation_gateway_failure_and_retry(self):
         ids = self.prepare_books()
@@ -225,6 +312,7 @@ class Desktop(WaylandDesktop):
         time.sleep(max(0, started + 10.2 - time.monotonic()))
         self.capture("timeout-dark")
         self.click(805, 355)
+        self.capture("retry-dark")
         self.assertEqual(received.get(timeout=1), source)
         self.key("Escape")
         release.set()

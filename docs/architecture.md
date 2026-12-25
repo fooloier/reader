@@ -12,7 +12,7 @@
 | 正文滚轮与触摸板 | [正文滚动](../src/reading/scroll.rs) | [桌面验证](../tests/ui/test_production.py) |
 | EPUB 排版、目录、图片 | [阅读会话](../src/reading/mod.rs)、[EPUB 界面](../src/reading/epub.rs)、[EPUB 解析](../crates/runtime/src/epub.rs) | [桌面验证](../tests/ui/test_production.py)、解析器测试 |
 | PDF 页面、目录、选区 | [PDF 界面](../src/reading/pdf/mod.rs)、[光栅化](../src/reading/pdf/raster.rs)、[文字](../src/reading/pdf/text.rs) | [桌面验证](../tests/ui/test_production.py)、文字测试 |
-| 选区翻译、请求与缓存 | [翻译界面](../src/reading/translation.rs)、[翻译服务](../crates/runtime/src/translation.rs) | [桌面验证](../tests/ui/test_production.py)、翻译服务测试 |
+| 选区翻译、查词与缓存 | [翻译界面](../src/reading/translation.rs)、[单词与上下文](../src/reading/translation/word.rs)、[翻译服务](../crates/runtime/src/translation.rs)、[提示词与结果解析](../crates/runtime/src/translation/query.rs) | [桌面验证](../tests/ui/test_production.py)、翻译服务测试 |
 | 构建依赖与特性 | [工作区清单](../Cargo.toml)、[锁文件](../Cargo.lock) | [测试入口](../tests/run.py) |
 
 运行检查使用 [验证技能](../.agents/skills/verify-reader/SKILL.md)。了解历史取舍读 [决策背景](decisions.md)。

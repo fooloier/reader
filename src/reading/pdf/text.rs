@@ -660,7 +660,7 @@ mod tests {
         }
         .text(|i| pages.get(i));
         assert_eq!(forward, reverse);
-        forward
+        (forward.0, forward.1)
     }
 
     #[test]

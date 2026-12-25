@@ -1,15 +1,20 @@
 use super::{DocumentSelection, PageText};
+use crate::reading::translation::word::{CONTEXT_SIDE, marked_sentence, selected_word};
 use std::collections::HashSet;
 
 impl DocumentSelection {
     pub(crate) fn text<'a>(
         self,
         page: impl Fn(usize) -> Option<&'a PageText>,
-    ) -> (String, Option<String>) {
+    ) -> (String, Option<String>, Option<String>) {
         if self.anchor.page == self.head.page {
             let i = self.anchor.page;
-            let raw = page(i).and_then(|p| p.text_for_runs(self.runs_on(i, p)?));
-            return (raw.unwrap_or_default(), None);
+            let Some((page, range)) = page(i).and_then(|p| Some((p, self.runs_on(i, p)?))) else {
+                return Default::default();
+            };
+            let raw = page.text_for_runs(range.clone()).unwrap_or_default();
+            let context = selected_word(&raw).and_then(|word| page.word_context(range, word));
+            return (raw, None, context);
         }
         let mut pages: Vec<_> = self.pages().map(|i| page(i).map(Layout::new)).collect();
         for i in 1..pages.len() {
@@ -36,7 +41,7 @@ impl DocumentSelection {
         let raw = raw.join("\n");
         let body = body.join("\n");
         let changed = body != raw;
-        (raw, changed.then_some(body))
+        (raw, changed.then_some(body), None)
     }
 }
 
@@ -55,6 +60,35 @@ struct Line {
 }
 
 impl PageText {
+    fn word_context(&self, range: std::ops::RangeInclusive<usize>, word: &str) -> Option<String> {
+        let (first, last) = range.into_inner();
+        let mut lo = first;
+        let mut hi = last;
+        let adjacent = |i: usize| {
+            let a = self.runs[i].rect;
+            let b = self.runs[i + 1].rect;
+            let dy = b.center_y() - a.center_y();
+            let height = a.h.max(b.h);
+            dy >= -0.6 * height && dy <= 1.8 * height && b.x - a.right() < 0.08
+        };
+        while lo > first.saturating_sub(CONTEXT_SIDE) && adjacent(lo - 1) {
+            lo -= 1;
+        }
+        while hi + 1 < self.runs.len() && hi - last < CONTEXT_SIDE && adjacent(hi) {
+            hi += 1;
+        }
+        let prefix = Self::join_runs(&self.runs[lo..=last], false);
+        let start = prefix.rfind(word)?;
+        if prefix[start + word.len()..]
+            .chars()
+            .any(char::is_alphanumeric)
+        {
+            return None;
+        }
+        let text = Self::join_runs(&self.runs[lo..=hi], false);
+        marked_sentence(&text, start, word)
+    }
+
     fn compact_text(&self, ids: &[usize]) -> String {
         ids.iter().map(|&i| self.runs[i].text.as_str()).collect()
     }
