@@ -4,7 +4,7 @@ use ely_nsh_base::{
     tokens::{color, size, space, stroke},
 };
 use nsh_core::prelude::*;
-use reader_runtime::translation::TranslationService;
+use reader_runtime::translation::{TOTAL_TIMEOUT, TranslationResult, TranslationService};
 use std::{cell::Cell, rc::Rc};
 
 #[derive(Clone, PartialEq)]
@@ -18,9 +18,14 @@ struct Snapshot {
 enum ResultState {
     Closed,
     NoBody,
-    Loading,
-    Ready(String),
+    Loading(Option<String>),
+    Ready(TranslationResult),
     Failed(String),
+}
+
+struct Pending {
+    request: Spawned<()>,
+    timeout: Spawned<()>,
 }
 
 #[derive(Clone)]
@@ -33,7 +38,7 @@ pub struct Translation {
     size: Signal<Size<Points>>,
     origin: Rc<Cell<Point<Points>>>,
     overlay: Rc<Cell<Option<Bounds<Points>>>>,
-    epoch: Rc<Cell<u64>>,
+    pending: Rc<Cell<Option<Pending>>>,
 }
 
 impl Translation {
@@ -47,7 +52,7 @@ impl Translation {
             size: signal(Size::default()),
             origin: Rc::new(Cell::new(Point::default())),
             overlay: Rc::new(Cell::new(None)),
-            epoch: Rc::new(Cell::new(0)),
+            pending: Rc::new(Cell::new(None)),
         }
     }
 
@@ -112,12 +117,15 @@ impl Translation {
     }
 
     pub fn dismiss(&self) {
-        self.epoch.set(self.epoch.get().wrapping_add(1));
+        if let Some(pending) = self.pending.take() {
+            pending.request.cancel();
+            pending.timeout.cancel();
+        }
         self.result.set(ResultState::Closed);
     }
 
     pub fn translate(&self) {
-        if self.result.get_untracked() == ResultState::Loading {
+        if matches!(self.result.get_untracked(), ResultState::Loading(_)) {
             return;
         }
         let text = if let Some(snapshot) = self.snapshot.get_untracked() {
@@ -138,22 +146,31 @@ impl Translation {
             self.result.set(ResultState::NoBody);
             return;
         }
-        self.result.set(ResultState::Loading);
-        let reply = self.service.translate(&text);
-        let epoch = self.epoch.get();
-        let translation = self.clone();
+        self.result.set(ResultState::Loading(None));
+        let result = self.result;
+        let reply = self.service.translate(&text, move |reason| {
+            result.set(ResultState::Loading(Some(reason)))
+        });
         self.owner.run(|| {
-            spawn(async move {
-                let result = reply
-                    .await
-                    .unwrap_or_else(|_| Err("翻译服务已停止。".into()));
-                if translation.epoch.get() == epoch {
-                    translation.result.set(match result {
-                        Ok(text) => ResultState::Ready(text.to_string()),
+            let pending = self.pending.clone();
+            let timeout = set_timeout(TOTAL_TIMEOUT, move || {
+                if let Some(active) = pending.take() {
+                    active.request.cancel();
+                    result.set(ResultState::Failed("翻译超时，请稍后重试。".into()));
+                }
+            });
+            let pending = self.pending.clone();
+            let request = spawn(async move {
+                let reply = reply.await;
+                if let Some(active) = pending.take() {
+                    active.timeout.cancel();
+                    result.set(match reply {
+                        Ok(translation) => ResultState::Ready(translation),
                         Err(error) => ResultState::Failed(error),
                     });
                 }
-            })
+            });
+            self.pending.set(Some(Pending { request, timeout }));
         });
     }
 
@@ -206,7 +223,9 @@ impl Translation {
             let close = translator.clone();
             let status = match &state {
                 ResultState::NoBody => Some(ui::muted_text("待选择")),
-                ResultState::Loading => Some(ui::muted_text("翻译中")),
+                ResultState::Loading(None) => Some(ui::muted_text("35B 翻译中")),
+                ResultState::Loading(Some(_)) => Some(ui::muted_text("正在重试")),
+                ResultState::Ready(reply) if reply.fallback => Some(ui::muted_text("备用模型 9B")),
                 ResultState::Ready(_) => None,
                 ResultState::Failed(_) => {
                     Some(ui::muted_text("错误").text_color(color::destructive))
@@ -220,16 +239,24 @@ impl Translation {
                     .justify_center()
                     .child(ui::body_text("未检测到正文，请重新选择"))
                     .into_element(),
-                ResultState::Loading => view()
+                ResultState::Loading(reason) => view()
                     .flex_1()
                     .items_center()
                     .justify_center()
+                    .gap(space::S3)
                     .child(
                         ely_nsh_base::spinner()
                             .label("正在翻译")
                             .variant(SpinnerVariant::Bars)
                             .size(ElySize::Default),
                     )
+                    .child(ui::muted_text(match reason {
+                        Some(reason) => format!("35B {reason}，已切换至 9B"),
+                        None => format!(
+                            "若 {} 秒内未响应，将自动切换至 9B",
+                            translator.service.primary_timeout().as_secs()
+                        ),
+                    }))
                     .into_element(),
                 ResultState::Failed(error) => {
                     let translator = translator.clone();
@@ -249,7 +276,8 @@ impl Translation {
                         )))
                         .into_element()
                 }
-                ResultState::Ready(text) => {
+                ResultState::Ready(reply) => {
+                    let text = reply.text.to_string();
                     #[derive(Clone, Copy, PartialEq, Eq)]
                     enum CopyState {
                         Idle,

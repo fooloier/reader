@@ -10,27 +10,53 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const ENDPOINT: &str = "https://index-translate.bilibili.com/v1/chat/completions";
+pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
+const PRIMARY_TIMEOUT: Duration = Duration::from_secs(4);
 const MODEL: &str = "Index-Translate-35B-A3B";
+const FALLBACK: &str = "Index-Translate-9B";
+const FALLBACK_WINDOW: Duration = Duration::from_secs(60);
 const MAX_SOURCE_BYTES: usize = 16 * 1024;
 const MAX_RESULT_BYTES: usize = 128 * 1024;
 const DISK_LIMIT: usize = 50 * 1024 * 1024;
 const MEMORY_LIMIT: usize = 2 * 1024 * 1024;
-type Reply = Result<Arc<str>, String>;
+
+#[derive(Clone, Debug)]
+enum Failure {
+    Unavailable(String),
+    Other(String),
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        Self::Other(message.into())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TranslationResult {
+    pub text: Arc<str>,
+    pub fallback: bool,
+}
+
+type Reply = Result<Arc<str>, Failure>;
 type Waiter = oneshot::Sender<Reply>;
 
 #[derive(Clone)]
 pub struct TranslationService {
     commands: Sender<Command>,
     epoch: Arc<AtomicU64>,
+    primary_timeout: Duration,
 }
 
 enum Command {
     Translate {
-        source: String,
+        source: Arc<str>,
+        model: &'static str,
+        deadline: Instant,
         epoch: u64,
         reply: Waiter,
     },
@@ -38,7 +64,9 @@ enum Command {
 }
 struct Job {
     key: String,
-    source: String,
+    source: Arc<str>,
+    model: &'static str,
+    deadline: Instant,
     epoch: u64,
 }
 struct Finished {
@@ -63,7 +91,7 @@ impl TranslationService {
         Self::start(
             cache_dir.join("translations.sqlite3"),
             ENDPOINT.into(),
-            Duration::from_secs(60),
+            PRIMARY_TIMEOUT,
             DISK_LIMIT,
             MEMORY_LIMIT,
         )
@@ -71,7 +99,7 @@ impl TranslationService {
     fn start(
         path: PathBuf,
         endpoint: String,
-        timeout: Duration,
+        primary_timeout: Duration,
         disk_limit: usize,
         memory_limit: usize,
     ) -> Self {
@@ -85,12 +113,9 @@ impl TranslationService {
             std::thread::Builder::new()
                 .name(format!("translation-http-{ix}"))
                 .spawn(move || {
-                    let agent = ureq::Agent::config_builder()
-                        .timeout_global(Some(timeout))
-                        .build()
-                        .new_agent();
+                    let agent = ureq::Agent::new_with_defaults();
                     for job in work {
-                        let result = request(&agent, &endpoint, &job.source);
+                        let result = request(&agent, &endpoint, &job);
                         if done.send(Finished { job, result }).is_err() {
                             break;
                         }
@@ -107,15 +132,62 @@ impl TranslationService {
                 coordinate(requests, jobs, completions, worker_epoch, cache, endpoint);
             })
             .expect("无法创建翻译缓存线程");
-        Self { commands, epoch }
+        Self {
+            commands,
+            epoch,
+            primary_timeout,
+        }
     }
-    pub fn translate(&self, source: &str) -> oneshot::Receiver<Reply> {
-        let (reply, receive) = oneshot::channel();
-        let source = source
+    pub fn primary_timeout(&self) -> Duration {
+        self.primary_timeout
+    }
+
+    pub fn translate<F: FnOnce(String)>(
+        &self,
+        source: &str,
+        on_fallback: F,
+    ) -> impl Future<Output = Result<TranslationResult, String>> + use<F> {
+        let started = Instant::now();
+        let service = self.clone();
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        let source: Arc<str> = source
             .replace("\r\n", "\n")
             .replace('\r', "\n")
             .trim()
-            .to_owned();
+            .into();
+        let primary = self.submit(source.clone(), MODEL, epoch, started + self.primary_timeout);
+        async move {
+            let stopped = |_| "翻译服务已停止。".to_owned();
+            match primary.await.map_err(stopped)? {
+                Ok(text) => {
+                    return Ok(TranslationResult {
+                        text,
+                        fallback: false,
+                    });
+                }
+                Err(Failure::Other(error)) => return Err(error),
+                Err(Failure::Unavailable(reason)) => on_fallback(reason),
+            }
+            let backup = service.submit(source, FALLBACK, epoch, started + TOTAL_TIMEOUT);
+            match backup.await.map_err(stopped)? {
+                Ok(text) => Ok(TranslationResult {
+                    text,
+                    fallback: true,
+                }),
+                Err(Failure::Unavailable(error)) => Err(format!("35B 暂不可用，9B {error}。")),
+                Err(Failure::Other(error)) => Err(error),
+            }
+        }
+    }
+
+    fn submit(
+        &self,
+        source: Arc<str>,
+        model: &'static str,
+        epoch: u64,
+        deadline: Instant,
+    ) -> oneshot::Receiver<Reply> {
+        let (reply, receive) = oneshot::channel();
         let error = if source.is_empty() {
             Some("请先选择文字。")
         } else if source.len() > MAX_SOURCE_BYTES {
@@ -127,7 +199,9 @@ impl TranslationService {
             let _ = reply.send(Err(error.into()));
         } else if let Err(error) = self.commands.try_send(Command::Translate {
             source,
-            epoch: self.epoch.load(Ordering::SeqCst),
+            model,
+            deadline,
+            epoch,
             reply,
         }) && let Command::Translate { reply, .. } = error.into_inner()
         {
@@ -150,17 +224,17 @@ impl TranslationService {
         Self::start(
             cache_dir.join("translations.sqlite3"),
             endpoint,
-            Duration::from_secs(3),
+            PRIMARY_TIMEOUT,
             DISK_LIMIT,
             MEMORY_LIMIT,
         )
     }
 }
 
-fn cache_key(endpoint: &str, source: &str) -> String {
+fn cache_key(endpoint: &str, model: &str, source: &str) -> String {
     format!(
         "{:x}",
-        Sha256::digest(serde_json::to_vec(&(endpoint, MODEL, "zh-Hans", 1, source)).unwrap())
+        Sha256::digest(serde_json::to_vec(&(endpoint, model, "zh-Hans", 1, source)).unwrap())
     )
 }
 
@@ -177,6 +251,7 @@ fn coordinate(
     mut cache: Cache,
     endpoint: String,
 ) {
+    let mut fallback_until = None;
     let mut current_epoch = epoch.load(Ordering::SeqCst);
     let mut inflight: HashMap<(String, u64), Vec<Waiter>> = HashMap::new();
     loop {
@@ -191,6 +266,8 @@ fn coordinate(
             }
             Incoming::Command(Command::Translate {
                 source,
+                model,
+                deadline,
                 epoch: requested_epoch,
                 reply,
             }) => {
@@ -203,9 +280,13 @@ fn coordinate(
                     let _ = reply.send(Err("翻译缓存已清除，请重试。".into()));
                     continue;
                 }
-                let key = cache_key(&endpoint, &source);
+                let key = cache_key(&endpoint, model, &source);
                 if let Some(text) = cache.get(&key) {
                     let _ = reply.send(Ok(text));
+                    continue;
+                }
+                if model == MODEL && fallback_until.is_some_and(|until| Instant::now() < until) {
+                    let _ = reply.send(Err(Failure::Unavailable("暂不可用".into())));
                     continue;
                 }
                 if let Some(waiters) = inflight.get_mut(&(key.clone(), latest)) {
@@ -223,6 +304,8 @@ fn coordinate(
                 let job = Job {
                     key: key.clone(),
                     source,
+                    model,
+                    deadline,
                     epoch: latest,
                 };
                 match jobs.try_send(job) {
@@ -235,10 +318,17 @@ fn coordinate(
                 }
             }
             Incoming::Finished(Finished { job, result }) => {
-                if job.epoch == epoch.load(Ordering::SeqCst)
-                    && let Ok(text) = &result
-                {
-                    cache.put(&job.key, text.clone());
+                if job.epoch == epoch.load(Ordering::SeqCst) {
+                    match (job.model, &result) {
+                        (MODEL, Err(Failure::Unavailable(_))) => {
+                            fallback_until = Some(Instant::now() + FALLBACK_WINDOW)
+                        }
+                        (MODEL, Ok(_)) | (FALLBACK, Err(_)) => fallback_until = None,
+                        _ => {}
+                    }
+                    if let Ok(text) = &result {
+                        cache.put(&job.key, text.clone());
+                    }
                 }
                 for reply in inflight.remove(&(job.key, job.epoch)).unwrap_or_default() {
                     let _ = reply.send(result.clone());
@@ -248,29 +338,31 @@ fn coordinate(
     }
 }
 
-fn request(agent: &ureq::Agent, endpoint: &str, source: &str) -> Reply {
+fn request(agent: &ureq::Agent, endpoint: &str, job: &Job) -> Reply {
+    let Some(remaining) = job.deadline.checked_duration_since(Instant::now()) else {
+        return Err("翻译排队超时，请重试。".into());
+    };
+    let source = &job.source;
     let body = json!({
-        "model": MODEL,
+        "model": job.model,
         "messages": [{"role": "user", "content": format!("请将以下文本翻译为简体中文，直接输出翻译结果，不要进行任何解释。\n\n{source}")}],
         "temperature": 0, "stream": false, "max_tokens": 16384,
         "chat_template_kwargs": {"enable_thinking": false}
     });
     let mut response = agent
         .post(endpoint)
+        .config()
+        .timeout_global(Some(remaining))
+        .build()
         .header("User-Agent", "Index-Translate-Client/1.0")
         .send_json(body)
-        .map_err(|error| match error {
-            ureq::Error::StatusCode(429) => "翻译服务请求过多，请稍后重试。".into(),
-            ureq::Error::Timeout(_) => "翻译请求超时，请重试。".into(),
-            ureq::Error::StatusCode(code) => format!("翻译服务暂不可用（HTTP {code}），请重试。"),
-            _ => format!("无法连接翻译服务：{error}"),
-        })?;
+        .map_err(request_error)?;
     let body: serde_json::Value = response
         .body_mut()
         .with_config()
         .limit(MAX_RESULT_BYTES as u64)
         .read_json()
-        .map_err(|_| "翻译服务返回了不完整或无效的数据，请重试。".to_owned())?;
+        .map_err(request_error)?;
     let choice = &body["choices"][0];
     if choice["finish_reason"].as_str() != Some("stop") {
         return Err("翻译结果不完整，请缩小选区后重试。".into());
@@ -283,6 +375,23 @@ fn request(agent: &ureq::Agent, endpoint: &str, source: &str) -> Reply {
         return Err("翻译服务没有返回有效译文，请重试。".into());
     }
     Ok(Arc::from(content))
+}
+
+fn request_error(error: ureq::Error) -> Failure {
+    match error {
+        ureq::Error::StatusCode(429) => "翻译服务请求过多，请稍后重试。".into(),
+        ureq::Error::Timeout(_) => Failure::Unavailable("请求超时".into()),
+        ureq::Error::StatusCode(code @ (408 | 500..=599)) => {
+            Failure::Unavailable(format!("请求失败（HTTP {code}）"))
+        }
+        ureq::Error::StatusCode(code) => {
+            Failure::Other(format!("翻译请求失败（HTTP {code}），请重试。"))
+        }
+        ureq::Error::Json(_) | ureq::Error::BodyExceedsLimit(_) => {
+            "翻译服务返回了不完整或无效的数据，请重试。".into()
+        }
+        _ => "无法连接翻译服务，请检查网络后重试。".into(),
+    }
 }
 
 impl Cache {
@@ -511,8 +620,10 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         path
     }
-    fn receive(reply: oneshot::Receiver<Reply>) -> Reply {
-        futures::executor::block_on(reply).unwrap()
+    fn receive(
+        reply: impl Future<Output = Result<TranslationResult, String>>,
+    ) -> Result<Arc<str>, String> {
+        futures::executor::block_on(reply).map(|result| result.text)
     }
     fn service(root: &Path, server: &Server) -> TranslationService {
         TranslationService::start(
@@ -533,7 +644,7 @@ mod tests {
         let root = temp_root("restart");
         let service = service(&root, &server);
         let replies = (0..24)
-            .map(|_| service.translate(" \r\nHello\r\n  world\r\n "))
+            .map(|_| service.translate(" \r\nHello\r\n  world\r\n ", |_| {}))
             .collect::<Vec<_>>();
         for reply in replies {
             assert_eq!(receive(reply).unwrap().as_ref(), "你好\n世界");
@@ -566,7 +677,7 @@ mod tests {
             MEMORY_LIMIT,
         );
         assert_eq!(
-            receive(restarted.translate("Hello\n  world"))
+            receive(restarted.translate("Hello\n  world", |_| {}))
                 .unwrap()
                 .as_ref(),
             "你好\n世界"
@@ -590,23 +701,70 @@ mod tests {
         let root = temp_root("errors");
         let service = service(&root, &server);
         for _ in 0..4 {
-            assert!(receive(service.translate("same source")).is_err());
+            assert!(receive(service.translate("same source", |_| {})).is_err());
         }
         assert_eq!(
-            receive(service.translate("same source")).unwrap().as_ref(),
+            receive(service.translate("same source", |_| {}))
+                .unwrap()
+                .as_ref(),
             "完整译文"
         );
         assert!(
-            receive(service.translate(&"x".repeat(MAX_SOURCE_BYTES + 1)))
+            receive(service.translate(&"x".repeat(MAX_SOURCE_BYTES + 1), |_| {}))
                 .unwrap_err()
                 .contains("过长")
         );
-        assert!(receive(service.translate(" \n")).is_err());
+        assert!(receive(service.translate(" \n", |_| {})).is_err());
         assert_eq!(server.requests.len(), 5);
         drop(service);
         drop(server);
         std::fs::remove_dir_all(root).unwrap();
     }
+    #[test]
+    fn gateway_errors_use_one_fallback_and_keep_model_caches_separate() {
+        let server = Server::new(|ix| match ix {
+            1 => (200, success("主模型")),
+            2 => (504, "gateway timeout".into()),
+            3 => (200, success("备用模型")),
+            4 => (503, "unavailable".into()),
+            _ => (200, success("恢复")),
+        });
+        let root = temp_root("fallback");
+        let service = service(&root, &server);
+        let translate =
+            |source| futures::executor::block_on(service.translate(source, |_| {})).unwrap();
+        assert!(!translate("cached").fallback);
+        let reply = futures::executor::block_on(service.translate("bank", |reason| {
+            assert!(reason.contains("504"));
+        }))
+        .unwrap();
+        assert!(reply.fallback);
+        assert_eq!(&*reply.text, "备用模型");
+        assert!(translate("bank").fallback);
+        assert!(!translate("cached").fallback);
+        assert_eq!(server.requests.len(), 3);
+        assert!(
+            receive(service.translate("other", |_| {}))
+                .unwrap_err()
+                .contains("503")
+        );
+        let recovered = translate("bank");
+        assert_eq!(&*recovered.text, "恢复");
+        assert!(!recovered.fallback);
+        let requests = server.requests.try_iter().collect::<Vec<_>>();
+        assert_eq!(requests[1]["messages"], requests[2]["messages"]);
+        assert_eq!(
+            requests
+                .iter()
+                .map(|req| req["model"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [MODEL, MODEL, FALLBACK, FALLBACK, MODEL]
+        );
+        drop(service);
+        drop(server);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn timeout_and_clear_cannot_repopulate_from_inflight() {
         let (release, gate) = bounded(1);
@@ -619,7 +777,7 @@ mod tests {
         });
         let root = temp_root("clear");
         let service = service(&root, &server);
-        let first = service.translate("old");
+        let first = service.translate("old", |_| {});
         server
             .requests
             .recv_timeout(Duration::from_secs(1))
@@ -629,7 +787,7 @@ mod tests {
             .unwrap();
         release.send(()).unwrap();
         assert!(receive(first).is_ok());
-        assert!(receive(service.translate("old")).is_ok());
+        assert!(receive(service.translate("old", |_| {})).is_ok());
         server
             .requests
             .recv_timeout(Duration::from_secs(1))
@@ -637,23 +795,26 @@ mod tests {
         drop(service);
         drop(server);
         std::fs::remove_dir_all(root).unwrap();
-        let server = Server::new(|_| {
-            thread::sleep(Duration::from_millis(100));
-            (200, success("late"))
+        let server = Server::new(|ix| {
+            if ix == 1 {
+                thread::sleep(Duration::from_millis(200));
+                return (200, success("late"));
+            }
+            (200, success("备用译文"))
         });
         let root = temp_root("timeout");
         let service = TranslationService::start(
             root.join("cache.db"),
             server.url.clone(),
-            Duration::from_millis(20),
+            Duration::from_millis(75),
             DISK_LIMIT,
             MEMORY_LIMIT,
         );
-        assert!(
-            receive(service.translate("hello"))
-                .unwrap_err()
-                .contains("超时")
-        );
+        let reply = service.translate("hello", |reason| assert!(reason.contains("超时")));
+        assert_eq!(&*receive(reply).unwrap(), "备用译文");
+        assert_eq!(server.requests.len(), 2);
+        assert_eq!(server.requests.recv().unwrap()["model"], MODEL);
+        assert_eq!(server.requests.recv().unwrap()["model"], FALLBACK);
         drop(service);
         drop(server);
         std::fs::remove_dir_all(root).unwrap();
@@ -706,7 +867,7 @@ mod tests {
             MEMORY_LIMIT,
         );
         let replies = (0..12)
-            .map(|ix| service.translate(&format!("source {ix}")))
+            .map(|ix| service.translate(&format!("source {ix}"), |_| {}))
             .collect::<Vec<_>>();
         for _ in 0..3 {
             server
@@ -729,7 +890,7 @@ mod tests {
         for reply in replies {
             assert_eq!(receive(reply).unwrap().as_ref(), "完整结果");
         }
-        assert!(receive(service.translate("source 0")).is_ok());
+        assert!(receive(service.translate("source 0", |_| {})).is_ok());
         assert!(
             futures::executor::block_on(service.clear())
                 .unwrap()
@@ -753,15 +914,20 @@ mod tests {
 
     #[test]
     fn key_preserves_internal_structure_and_namespaces_endpoint() {
-        assert_ne!(cache_key("a", "one\n two"), cache_key("a", "one two"));
-        assert_ne!(cache_key("a", "same"), cache_key("b", "same"));
+        assert_ne!(
+            cache_key("a", MODEL, "one\n two"),
+            cache_key("a", MODEL, "one two")
+        );
+        assert_ne!(cache_key("a", MODEL, "same"), cache_key("b", MODEL, "same"));
     }
     #[test]
     #[ignore = "显式运行公共接口连通性检查"]
     fn public_api_smoke() {
         let root = temp_root("public");
         let service = TranslationService::new(&root);
-        let result = receive(service.translate("Hello, world."));
+        let result = futures::executor::block_on(
+            service.translate("Hello, world.", |reason| println!("切换备用模型：{reason}")),
+        );
         println!("公共翻译接口结果：{result:?}");
         assert!(result.is_ok());
         drop(service);

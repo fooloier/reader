@@ -124,17 +124,18 @@ class Desktop(WaylandDesktop):
         self.driver({"op": "settings", "value": settings})
         return ids
 
-    def translation_server(self, translation="Translation fixture", *, fail_first=False):
+    def translation_server(self, translation="Translation fixture", *, respond=None):
         received = queue.Queue()
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_POST(self):
-                nonlocal fail_first
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 received.put(data["messages"][0]["content"].split("\n\n", 1)[1])
-                if fail_first:
-                    fail_first = False
-                    self.send_error(429)
+                status = respond(data["model"]) if respond else 200
+                if status is None:
+                    return
+                if status != 200:
+                    self.send_error(status)
                     return
                 body = json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": translation}}]}).encode()
                 self.send_response(200)
@@ -154,6 +155,86 @@ class Desktop(WaylandDesktop):
         self.env["READER_TEST_TRANSLATION_ENDPOINT"] = f"http://127.0.0.1:{server.server_port}"
         self.env["NO_PROXY"] = "127.0.0.1"
         return received
+
+    def test_translation_gateway_failure_and_retry(self):
+        ids = self.prepare_books()
+        self.driver({"op": "workspace", "value": {"tabs": [ids["epub"]], "active": ids["epub"]}})
+        models = []
+        release = threading.Event()
+
+        def respond(model):
+            models.append(model)
+            if len(models) == 2:
+                release.wait(3)
+            return 504 if len(models) <= 3 else 200
+
+        received = self.translation_server(respond=respond)
+        self.addCleanup(release.set)
+        self.start("gateway")
+        self.wait_text("Some bold and italic text.")
+        self.drag(215, 126, 447, 178)
+        self.click(480, 200)
+        source = received.get(timeout=5)
+        self.assertEqual(received.get(timeout=2), source)
+        self.wait_text("9B", crop="380x190+463+193", psm=11)
+        self.capture("fallback")
+        self.key("ctrl+shift+t")
+        release.set()
+        self.wait_text("504", crop="325x23+505+294", psm=7)
+        self.capture("failed")
+        self.assertTrue(received.empty())
+        self.click(800, 360)
+        self.wait_text("Translation fixture")
+        self.assertEqual([received.get(timeout=1) for _ in range(2)], [source, source])
+        self.assertEqual(models, ["Index-Translate-35B-A3B", "Index-Translate-9B"] * 2)
+        self.capture("recovered")
+        self.click(800, 405)
+        self.assertEqual(self.clipboard(), "Translation fixture")
+        self.quit()
+
+    def test_translation_time_limit_and_dismissal(self):
+        ids = self.prepare_books()
+        self.driver({"op": "workspace", "value": {"tabs": [ids["epub"]], "active": ids["epub"]}})
+        release = threading.Event()
+        models = []
+
+        def respond(model):
+            models.append(model)
+            if len(models) <= 2:
+                release.wait(15)
+                return None
+            if len(models) == 3:
+                release.wait(3)
+                return 504
+            return 200
+
+        received = self.translation_server(respond=respond)
+        self.addCleanup(release.set)
+        self.start("deadline")
+        self.wait_text("Some bold and italic text.")
+        self.click(1035, 64)
+        self.drag(215, 126, 447, 178)
+        self.click(480, 200)
+        source = received.get(timeout=3)
+        started = time.monotonic()
+        self.capture("primary-dark")
+        self.assertEqual(received.get(timeout=4.5), source)
+        self.assertEqual(models, ["Index-Translate-35B-A3B", "Index-Translate-9B"])
+        self.wait_text("9B", crop="380x190+463+193", psm=11)
+        self.capture("fallback-dark")
+        time.sleep(max(0, started + 10.2 - time.monotonic()))
+        self.capture("timeout-dark")
+        self.click(805, 355)
+        self.assertEqual(received.get(timeout=1), source)
+        self.key("Escape")
+        release.set()
+        with self.assertRaises(queue.Empty):
+            received.get(timeout=.5)
+        self.capture("dismissed")
+        self.key("ctrl+shift+t")
+        self.wait_text("Translation fixture")
+        self.capture("recovered-dark")
+        self.quit()
 
     def assert_bottom_stroke(self, crop, label):
         bottom = self.run_command(
@@ -278,7 +359,8 @@ class Desktop(WaylandDesktop):
             return header + body + b"\n" + note + footer
 
         ids = self.prepare_books(annotated)
-        received = self.translation_server(fail_first=True)
+        responses = iter([429])
+        received = self.translation_server(respond=lambda _: next(responses, 200))
         self.driver({"op": "workspace", "value": {"tabs": [ids["pdf"]], "active": ids["pdf"]}})
         self.start("body")
         self.wait_pdf_page(1)
