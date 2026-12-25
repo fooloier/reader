@@ -111,6 +111,7 @@ struct Run {
     rect: NormRect,
     baseline: f32,
     em: f32,
+    space_before: bool,
     note: bool,
 }
 
@@ -118,6 +119,7 @@ struct Run {
 /// and normalized bounding rect — the entire text layer in one interpret pass.
 struct Collector {
     runs: Vec<Run>,
+    next_x: Option<f64>,
     page_w: f32,
     page_h: f32,
     note_stack: Vec<bool>,
@@ -210,14 +212,25 @@ impl Collector {
             w: ((bbox.x1 - bbox.x0) as f32 / self.page_w).clamp(0.0, 1.0),
             h: ((bbox.y1 - bbox.y0) as f32 / self.page_h).clamp(0.0, 1.0),
         };
-        let [_, _, c, d, _, y] = m.as_coeffs();
+        let [a, _, c, d, x, y] = m.as_coeffs();
         // Hayro scales glyphs from a 1000-unit em before applying the text transform.
         let em = (c.hypot(d) * 1000.) as f32 / self.page_h;
+        // PDF TJ can advance the pen instead of drawing a space. Measure the extra
+        // advance, excluding the blank margins already built into the glyphs.
+        let space_before = a > 0. && self.next_x.is_some_and(|next| x - next >= 160. * a);
+        let advance = match glyph {
+            Glyph::Outline(g) => g.advance_width(),
+            Glyph::Type3(g) => g.advance_width(),
+        };
+        self.next_x = advance
+            .filter(|&width| width > 0.)
+            .map(|width| x + a * f64::from(width));
         self.runs.push(Run {
             text,
             rect,
             baseline: y as f32 / self.page_h,
             em,
+            space_before,
             note: self.note_stack.last() == Some(&true),
         });
     }
@@ -242,6 +255,7 @@ pub fn extract_page_text(doc: &Document, index: usize) -> Option<PageText> {
     );
     let mut collector = Collector {
         runs: Vec::new(),
+        next_x: None,
         page_w,
         page_h,
         note_stack: Vec::new(),
@@ -336,7 +350,7 @@ impl PageText {
                 if let Some(p) = prev {
                     let line_h = run.rect.h.max(p.rect.h).max(0.001);
                     let new_line = (run.rect.center_y() - p.rect.center_y()).abs() > line_h * 0.6;
-                    let gap = run.rect.x - p.rect.right() > line_h * 0.6;
+                    let gap = run.space_before || run.rect.x - p.rect.right() > line_h * 0.6;
                     if newlines {
                         if new_line {
                             out.push('\n');
@@ -547,6 +561,7 @@ mod tests {
             rect: NormRect { x, y, w, h },
             baseline: y + h,
             em: h,
+            space_before: false,
             note: false,
         }
     }
@@ -781,6 +796,30 @@ mod tests {
     fn text_reconstruction_inserts_space_and_newline() {
         let t = sample().text();
         assert_eq!(t, "Hello World\nsecond");
+    }
+
+    #[test]
+    fn word_context_crosses_a_space_at_the_baseline_of_short_letters() {
+        let page = PageText::new(vec![
+            run("My ", 0.10, 0.10, 0.09, 0.02),
+            run("bank", 0.19, 0.10, 0.10, 0.02),
+            run(" ", 0.29, 0.12, 0.002, 0.002),
+            run("account", 0.30, 0.111, 0.12, 0.009),
+        ]);
+        for (i, sentence) in [(1, "My <w>bank</w> account"), (3, "My bank <w>account</w>")] {
+            let point = PagePoint {
+                page: 0,
+                point: NormPoint {
+                    x: page.runs[i].rect.x + 0.01,
+                    y: page.runs[i].rect.center_y(),
+                },
+            };
+            let selection = DocumentSelection {
+                anchor: point,
+                head: point,
+            };
+            assert_eq!(selection.text(|_| Some(&page)).2.as_deref(), Some(sentence));
+        }
     }
 
     #[test]

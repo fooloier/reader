@@ -65,11 +65,11 @@ impl PageText {
         let mut lo = first;
         let mut hi = last;
         let adjacent = |i: usize| {
-            let a = self.runs[i].rect;
-            let b = self.runs[i + 1].rect;
-            let dy = b.center_y() - a.center_y();
-            let height = a.h.max(b.h);
-            dy >= -0.6 * height && dy <= 1.8 * height && b.x - a.right() < 0.08
+            let a = &self.runs[i];
+            let b = &self.runs[i + 1];
+            let dy = b.baseline - a.baseline;
+            let em = a.em.max(b.em);
+            dy >= -0.5 * em && dy <= 1.5 * em && b.rect.x - a.rect.right() < 0.08
         };
         while lo > first.saturating_sub(CONTEXT_SIDE) && adjacent(lo - 1) {
             lo -= 1;

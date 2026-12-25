@@ -211,6 +211,39 @@ class Desktop(WaylandDesktop):
         self.assertTrue(received.empty())
         self.quit()
 
+    def test_dictionary_pdf_neighboring_words(self):
+        def page(i, body):
+            return body + b"\nBT /F1 24 Tf 40 200 Td [(ba) -40 (nk account) -278 (details.)] TJ ET"
+
+        ids = self.prepare_books(page)
+        self.driver({"op": "workspace", "value": {"tabs": [ids["pdf"]], "active": ids["pdf"]}})
+
+        def translate(source):
+            if "<w>bank</w>" in source:
+                return "<w>银行</w>账户详情"
+            if "<w>account</w>" in source:
+                return "银行<w>账户</w>详情"
+            return "释义"
+
+        received = self.translation_server(translate)
+        self.start("neighbors")
+        self.wait_pdf_page(1)
+        for word, left, right, meaning in [("bank", 291, 342, "银行"), ("account", 350, 430, "账户")]:
+            self.drag(left, 220, right, 220)
+            self.key("ctrl+c")
+            self.assertEqual(self.clipboard(), word)
+            self.key("ctrl+shift+t")
+            sentence = "bank account details.".replace(word, f"<w>{word}</w>")
+            self.assertCountEqual([received.get(timeout=2), received.get(timeout=2)], [word, sentence])
+            time.sleep(.25)
+            self.capture(word)
+            self.click(right + 350, 447)
+            self.assertEqual(self.clipboard(), "释义\n此处译为：" + meaning)
+        self.drag(505, 220, 291, 220)
+        self.key("ctrl+c")
+        self.assertEqual(self.clipboard(), "bank account details")
+        self.quit()
+
     def test_dictionary_pdf_same_word_different_sentences(self):
         def page(i, body):
             return (body + b"\nBT /F1 24 Tf 40 200 Td (bank of the river.) Tj ET"
