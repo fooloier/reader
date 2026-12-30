@@ -815,6 +815,35 @@ class Desktop(WaylandDesktop):
         self.wait_text("Some bold and italic text.")
         self.quit()
 
+    def test_epub_publisher_margins_and_long_urls(self):
+        book = self.root / "publisher.epub"
+        epub(book)
+        with zipfile.ZipFile(book) as archive:
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        entries["OPS/two.xhtml"] = f'''<html xmlns="http://www.w3.org/1999/xhtml">
+            <head><style>body {{ margin: 0 5pt; padding: 0; }}
+                h1 {{ margin: 0; background: black; color: white; }}</style></head>
+            <body><h1 id="second">Publisher margins</h1>
+            <p>https://example.org/{"x" * 240}</p></body></html>'''
+        with zipfile.ZipFile(book, "w") as archive:
+            for name, content in entries.items():
+                archive.writestr(name, content)
+        imported, = self.driver({"op": "import", "paths": [str(book)]})
+        book_id = imported[0]["id"]
+        self.driver({"op": "position", "id": book_id,
+                     "location": {"format": "epub", "href": "/OPS/two.xhtml", "anchor": ""}},
+                    {"op": "workspace", "value": {"tabs": [book_id], "active": book_id}})
+        self.start("publisher")
+        self.wait_text("Publisher margins", crop="1100x60+0+86", psm=7)
+        self.capture("margins")
+        line = self.run_command("magick", "png:-", "-depth", "8", "gray:-",
+                                input=self.image("1100x1+0+90")).stdout
+        self.assertAlmostEqual(line.index(0), 197, delta=1)
+        self.assertAlmostEqual(line.rindex(0), 902, delta=1)
+        self.click(25, 420)
+        self.wait_text("Some bold and italic text.")
+        self.quit()
+
     def test_epub_middle_chapter_edge_link(self):
         book = self.root / "margin.epub"
         epub(book)

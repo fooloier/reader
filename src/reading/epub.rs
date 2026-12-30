@@ -210,17 +210,25 @@ pub(super) fn pane(reader: Rc<Reading>, document: Arc<Document>) -> impl IntoEle
 fn stylesheet(s: &EpubSettings, dark: bool, paper: &str, ink: &str, accent: &str) -> String {
     let mut css = format!(
         r#"
-        html {{ background-color: {paper} !important; color-scheme: {} !important; }}
-        body {{ background-color: transparent !important; max-width: {}px; margin: 1em auto; padding-inline: 24px; }}
+        html {{
+            background-color: {paper} !important;
+            color-scheme: {} !important;
+            margin-inline: 0 !important;
+            width: auto !important;
+            max-width: none !important;
+            padding-inline: max(0px, (100% - {}px) / 2) !important;
+            overflow-wrap: anywhere;
+            font: {}px/{} sans-serif;
+        }}
+        body {{ background-color: transparent !important; margin: 1em auto; padding-inline: 24px; }}
         html, body {{ color: {ink} !important; scroll-behavior: auto !important; }}
-        html {{ font: {}px/{} sans-serif; }}
         p {{ margin-block: {}px; }}
         h1 {{ font-size: 1.4em; line-height: 1.5; margin: 0 0 0.5em; }}
         img, svg {{ max-width: 100%; }}
         a:any-link {{ color: {accent} !important; }}
         "#,
         if dark { "dark" } else { "light" },
-        s.width - 48.,
+        s.width,
         s.size,
         s.line_height,
         16. * s.paragraph_gap
@@ -255,12 +263,6 @@ fn stylesheet(s: &EpubSettings, dark: bool, paper: &str, ink: &str, accent: &str
         css.push_str(&format!(
             "p {{margin-block:{}px !important;}}",
             16. * s.paragraph_gap
-        ));
-    }
-    if s.width != defaults.width {
-        css.push_str(&format!(
-            "body {{max-width:{}px !important; margin-inline:auto !important;}}",
-            s.width
         ));
     }
     css
