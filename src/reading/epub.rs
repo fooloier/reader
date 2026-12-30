@@ -2,6 +2,7 @@ use super::{
     Document, Reading,
     translation::word::{marked_sentence, selected_word},
 };
+use crate::ui;
 use nsh_core::{element::NativeEvent, prelude::*};
 use nsh_platform_linux::{
     ComponentContext, Components, NativeComponent,
@@ -64,7 +65,14 @@ pub(super) fn pane(reader: Rc<Reading>, document: Arc<Document>) -> impl IntoEle
         session.record_epub(book, page, block);
     });
     let source = document.clone();
-    nsh_core::element::native(COMPONENT)
+    let previous = signal(ui::ChapterEdge::default());
+    let next = signal(ui::ChapterEdge::default());
+    effect(move || {
+        navigation.get();
+        previous.set(ui::ChapterEdge::default());
+        next.set(ui::ChapterEdge::default());
+    });
+    let web = nsh_core::element::native(COMPONENT)
         .key(format!("epub-{id}"))
         .test_id("epub-webview")
         .label("EPUB 正文")
@@ -98,7 +106,10 @@ pub(super) fn pane(reader: Rc<Reading>, document: Arc<Document>) -> impl IntoEle
             };
             let url = format!("{WEB_ORIGIN}{}", book.chapters[page].href);
             let fraction = if epoch == 0 { initial_fraction } else { 0. };
-            json!([id, url, {"epoch":epoch, "block":block, "fraction":fraction}])
+            json!([id, url, {
+                "epoch":epoch, "block":block, "fraction":fraction,
+                "previous": page > 0, "next": page + 1 < book.chapters.len()
+            }])
         })
         .on_native_event(move |event: &NativeEvent| {
             let Document::Epub(book) = document.as_ref() else {
@@ -125,6 +136,35 @@ pub(super) fn pane(reader: Rc<Reading>, document: Arc<Document>) -> impl IntoEle
             }
             let translation = &reader.translation;
             match data["kind"].as_str() {
+                Some("edge") => {
+                    for (side, edge) in [("previous", previous), ("next", next)] {
+                        if data["side"] == side {
+                            edge.set(ui::ChapterEdge {
+                                left: data["left"].as_f64().unwrap_or_default() as f32,
+                                width: data["width"].as_f64().unwrap_or_default() as f32,
+                                hovered: true,
+                                pressed: data["pressed"] == true,
+                            });
+                        } else {
+                            edge.update(|state| state.hovered = false);
+                        }
+                    }
+                }
+                Some("turn") => {
+                    let Some(app) = reader.app.upgrade() else {
+                        return;
+                    };
+                    if app.saving.get_untracked()
+                        || (data["keyboard"] == true && app.panel.get_untracked().is_some())
+                    {
+                        return;
+                    }
+                    match data["side"].as_str() {
+                        Some("previous") => reader.step(false),
+                        Some("next") => reader.step(true),
+                        _ => {}
+                    }
+                }
                 Some("position") => {
                     translation.invalidate();
                     if let Some(block) = data["block"].as_u64().map(|b| b as usize)
@@ -156,7 +196,15 @@ pub(super) fn pane(reader: Rc<Reading>, document: Arc<Document>) -> impl IntoEle
                 }
                 _ => {}
             }
-        })
+        });
+    view()
+        .relative()
+        .flex_1()
+        .min_h(px(0.))
+        .overflow_hidden()
+        .child(web)
+        .child(ui::chapter_edge(previous, false))
+        .child(ui::chapter_edge(next, true))
 }
 
 fn stylesheet(s: &EpubSettings, dark: bool, paper: &str, ink: &str, accent: &str) -> String {

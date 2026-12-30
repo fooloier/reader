@@ -719,6 +719,137 @@ class Desktop(WaylandDesktop):
                 self.assertTrue(start[step * 360:] == end[:-step * 360], f"滚轮一格应将正文上移 {step} 像素")
         self.quit()
 
+    def test_epub_chapter_edges(self):
+        book = self.prepare_books()["epub"]
+        self.driver({"op": "workspace", "value": {"tabs": [book], "active": book}})
+        self.start("chapter-edges")
+        first = "Some bold and italic text."
+        self.wait_text(first)
+
+        def hover(x, y):
+            self.move(x, y)
+            time.sleep(.25)
+
+        def strip(x):
+            return self.image(f"36x660+{x}+96")
+
+        hover(600, 400)
+        paper = strip(12)
+        body = self.reading_pixels()
+        hover(28, 200)
+        self.assertEqual(strip(12), paper)
+        hover(1095, 300)
+        self.assertEqual(strip(1034), paper)
+        hover(1048, 112)
+        self.capture("next")
+        self.assertNotEqual(strip(1034), paper)
+        self.assertEqual(self.reading_pixels(), body)
+        hover(1048, 64)
+        self.assertEqual(strip(1034), paper)
+        self.drag(1050, 245, 1050, 380)
+        self.drag(1050, 310, 925, 310)
+        self.move(1050, 310)
+        self.send_input("press 272")
+        time.sleep(.15)
+        self.capture("pressed")
+        self.move(930, 310)
+        time.sleep(.1)
+        self.move(1050, 310)
+        self.send_input("release 272")
+        time.sleep(.4)
+        self.wait_text(first)
+        self.wheel()
+        time.sleep(.35)
+        self.assertTrue(body[96 * 360:] == self.reading_pixels()[:-96 * 360])
+        self.click(1050, 736)
+        self.wait_text("The end.")
+        hover(1060, 700)
+        self.assertEqual(strip(1034), paper)
+        self.click(1035, 64)
+        hover(26, 710)
+        self.capture("previous-dark")
+        self.assertNotEqual(strip(12), strip(1034))
+        self.click(26, 710)
+        self.wait_text(first)
+        self.resize(700, 800)
+        hover(560, 400)
+        narrow = strip(636)
+        hover(655, 370)
+        self.capture("narrow")
+        self.assertEqual(strip(636), narrow)
+        self.click(655, 370)
+        time.sleep(.4)
+        self.wait_text(first)
+        self.quit()
+
+    def test_epub_edges_with_selection_and_panels(self):
+        book = self.prepare_books()["epub"]
+        self.driver({"op": "workspace", "value": {"tabs": [book], "active": book}})
+        received = self.translation_server()
+        self.start("edge-selection")
+        self.wait_text("Some bold and italic text.")
+        self.drag(215, 126, 1048, 178)
+        self.key("ctrl+c")
+        selected = self.clipboard()
+        self.assertIn("Some bold and italic text.", selected)
+        self.capture("selection")
+        self.click(1060, 202)
+        self.assertEqual(received.get(timeout=3), selected)
+        self.wait_text("Translation fixture")
+        self.capture("translation")
+        self.key("Escape")
+        self.click(1072, 64)
+        time.sleep(.35)
+        self.move(746, 420)
+        time.sleep(.25)
+        self.capture("settings")
+        self.click(746, 420)
+        self.wait_text("The end.")
+        self.key("Escape")
+        self.click(112, 63)
+        time.sleep(.35)
+        self.move(340, 460)
+        time.sleep(.25)
+        self.capture("contents")
+        self.click(340, 460)
+        self.wait_text("Some bold and italic text.")
+        self.quit()
+
+    def test_epub_middle_chapter_edge_link(self):
+        book = self.root / "margin.epub"
+        epub(book)
+        with zipfile.ZipFile(book) as archive:
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        entries["OPS/book.opf"] = entries["OPS/book.opf"].decode().replace(
+            "</manifest>", '<item id="three" href="three.xhtml" media-type="application/xhtml+xml"/></manifest>'
+        ).replace("</spine>", '<itemref idref="three"/></spine>')
+        entries["OPS/two.xhtml"] = '''<html xmlns="http://www.w3.org/1999/xhtml"><body>
+            <h1 id="second">Middle chapter</h1>
+            <a href="one.xhtml" style="position:fixed;right:6px;top:160px;width:52px;height:50px">Back</a>
+            </body></html>'''
+        entries["OPS/three.xhtml"] = '<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>Last chapter</h1></body></html>'
+        with zipfile.ZipFile(book, "w") as archive:
+            for name, content in entries.items():
+                archive.writestr(name, content)
+        imported, = self.driver({"op": "import", "paths": [str(book)]})
+        book_id = imported[0]["id"]
+        self.driver({"op": "workspace", "value": {"tabs": [book_id], "active": book_id}})
+        self.start("middle")
+        self.wait_text("Some bold and italic text.")
+        self.click(1050, 145)
+        self.wait_text("Middle chapter")
+        self.click(1064, 265)
+        self.wait_text("Some bold and italic text.")
+        self.key("Right")
+        self.wait_text("Middle chapter")
+        self.click(1064, 645)
+        self.wait_text("Last chapter")
+        self.click(26, 130)
+        self.wait_text("Middle chapter")
+        self.click(26, 720)
+        self.wait_text("Some bold and italic text.")
+        self.quit()
+
     def test_epub_wheel_accumulates_quick_steps(self):
         book = self.prepare_books()["epub"]
         self.driver({"op": "workspace", "value": {"tabs": [book], "active": book}})

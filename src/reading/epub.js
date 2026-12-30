@@ -40,7 +40,15 @@
         }
     };
     addEventListener('pointerdown', stopWheel, true);
-    addEventListener('keydown', stopWheel, true);
+    addEventListener('keydown', e => {
+        stopWheel();
+        if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey || e.target.isContentEditable ||
+            e.target.closest('input, textarea, select, video, audio')) return;
+        const side = {ArrowLeft: 'previous', PageUp: 'previous', ArrowRight: 'next', PageDown: 'next'}[e.key];
+        if (!side) return;
+        e.preventDefault();
+        send('turn', {side, keyboard: true});
+    }, true);
 
     window.readerTouchpad = (delta, fling = false) => {
         stopWheel();
@@ -58,17 +66,93 @@
         document.body.append(empty);
     }
 
+    const minEdge = 40, maxEdge = 64, overlayScrollbar = 16;
+    let edges = [];
+    let hover = null, press = null;
+    function showEdge(edge) {
+        const pressed = !!press;
+        if (hover?.edge === edge && hover.pressed === pressed) return;
+        hover = {edge, pressed};
+        if (!edge) return send('edge', {side: null});
+        send('edge', {
+            side: edge.side, pressed,
+            left: edge.left / innerWidth, width: edge.width / innerWidth
+        });
+    }
+    function leaveEdge() {
+        press = null;
+        showEdge(null);
+    }
+    function measureEdges(left, right) {
+        leaveEdge();
+        edges = [];
+        if (!document.body || root.scrollWidth > innerWidth) return;
+        const body = document.body.getBoundingClientRect();
+        const style = getComputedStyle(document.body);
+        left = Math.min(left, body.left + parseFloat(style.paddingLeft));
+        right = Math.max(right, body.right - parseFloat(style.paddingRight));
+        const gutter = pageHeight > innerHeight ? Math.max(overlayScrollbar, innerWidth - root.clientWidth) : 0;
+        const rtl = getComputedStyle(root).direction === 'rtl';
+        const start = rtl ? gutter : 0;
+        const end = innerWidth - (rtl ? 0 : gutter);
+        const previous = Math.floor(Math.min(maxEdge, left - start));
+        const next = Math.floor(Math.min(maxEdge, end - right));
+        if (target.previous && previous >= minEdge)
+            edges.push({side: 'previous', left: start, width: previous});
+        if (target.next && next >= minEdge)
+            edges.push({side: 'next', left: end - next, width: next});
+    }
+    function edgeAt(e) {
+        if (e.pointerType !== 'mouse' || (e.target !== document.body && e.target !== document.documentElement))
+            return null;
+        return edges.find(edge => e.clientX >= edge.left && e.clientX < edge.left + edge.width &&
+            e.clientY >= 0 && e.clientY < innerHeight) ?? null;
+    }
+    function stillPressed(e, edge) {
+        return press && press.edge === edge && press.id === e.pointerId &&
+            Math.hypot(e.clientX - press.x, e.clientY - press.y) < 4;
+    }
+    addEventListener('pointermove', e => {
+        const edge = edgeAt(e);
+        if (!stillPressed(e, edge)) press = null;
+        showEdge(e.buttons && !press ? null : edge);
+    });
+    addEventListener('pointerdown', e => {
+        const edge = edgeAt(e);
+        if (!edge || e.button !== 0) return leaveEdge();
+        e.preventDefault();
+        press = {edge, id: e.pointerId, x: e.clientX, y: e.clientY};
+        showEdge(edge);
+    });
+    addEventListener('pointerup', e => {
+        const edge = edgeAt(e);
+        const turn = e.button === 0 && stillPressed(e, edge);
+        press = null;
+        showEdge(edge);
+        if (turn) send('turn', {side: edge.side});
+    });
+    addEventListener('pointerout', e => { if (!e.relatedTarget) leaveEdge(); });
+    addEventListener('pointercancel', leaveEdge);
+    addEventListener('blur', leaveEdge);
+
     let pageHeight;
     function layout() {
         pageHeight = root.scrollHeight;
         stopWheel();
         touchTarget = null;
         blocks = [{index: 0, top: 0}];
+        let left = innerWidth, right = 0;
         for (const node of document.querySelectorAll('[data-reader-block]')) {
             if (!node.getClientRects().length) continue;
-            const top = Math.round(node.getBoundingClientRect().top + scrollY);
+            const rect = node.getBoundingClientRect();
+            if (node !== document.body) {
+                left = Math.min(left, rect.left);
+                right = Math.max(right, rect.right);
+            }
+            const top = Math.round(rect.top + scrollY);
             blocks.push({index: Number(node.getAttribute('data-reader-block')), top});
         }
+        measureEdges(left, right);
         blocks.sort((a,b) => a.top - b.top);
         const i = Math.max(0, blocks.findIndex(b => b.index === target.block));
         const top = blocks[i].top;
@@ -86,6 +170,7 @@
     addEventListener('resize', layout);
     document.fonts.ready.then(layout);
     addEventListener('scroll', () => {
+        if (press) leaveEdge();
         if (pageHeight !== root.scrollHeight) return layout();
         if (scrollY === restored) return;
         restored = scrollY;

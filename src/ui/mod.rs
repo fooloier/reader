@@ -207,6 +207,7 @@ pub fn tooltip_bubble(title: impl IntoReactive<SharedString>) -> nsh_base::Toolt
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Glyph {
     Ely(IconGlyph),
+    ChevronRight,
     Sidebar,
     FitWidth,
     Moon,
@@ -218,6 +219,7 @@ impl Glyph {
     fn custom_path(self) -> Option<&'static str> {
         match self {
             Self::Ely(_) => None,
+            Self::ChevronRight => Some("M8.5 5L15.5 12L8.5 19"),
             Self::Sidebar => Some("M4 5H20V19H4ZM9.5 5V19"),
             Self::FitWidth => {
                 Some("M4 6V18M20 6V18M8 12H16M10.5 9.5L8 12L10.5 14.5M13.5 9.5L16 12L13.5 14.5")
@@ -260,6 +262,50 @@ pub fn glyph_view(glyph: impl Fn() -> Glyph + 'static, side: f32) -> impl IntoEl
         .flex_shrink_0()
         .into_element(),
     })
+}
+
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct ChapterEdge {
+    pub left: f32,
+    pub width: f32,
+    pub hovered: bool,
+    pub pressed: bool,
+}
+
+pub fn chapter_edge(edge: Signal<ChapterEdge>, forward: bool) -> impl IntoElement {
+    let opacity = animated_value(0.);
+    effect(move || {
+        let state = edge.get();
+        if state.width == 0. {
+            opacity.set(0.);
+        } else {
+            animate(
+                &opacity,
+                f32::from(state.hovered),
+                motion::FAST,
+                motion::OUT,
+            );
+        }
+    });
+    view()
+        .absolute()
+        .top(space::S0)
+        .left(move || relative(edge.get().left))
+        .w(move || relative(edge.get().width))
+        .h_full()
+        .pointer_events(nsh_core::PointerEvents::None)
+        .bind_opacity(&opacity)
+        .items_center()
+        .justify_center()
+        .bg(move || color::foreground().opacity(if edge.get().pressed { 0.11 } else { 0.055 }))
+        .text_color(color::muted_foreground)
+        .child(
+            view()
+                .when(!forward, |arrow| {
+                    arrow.rotate(Radians(std::f32::consts::PI))
+                })
+                .child(glyph_view(|| Glyph::ChevronRight, size::ICON.0)),
+        )
 }
 
 pub fn tool_button(
