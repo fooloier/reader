@@ -1,6 +1,6 @@
 ---
 name: verify-reader
-description: 验证 Reader 的 NSH 桌面窗口、书库、PDF 和 EPUB 阅读、设置及恢复。修改用户交互或需要运行证据时使用。
+description: 验证 Reader 的 NSH 桌面窗口、书库、PDF 和 EPUB 阅读、翻译与查词、设置及恢复。修改用户交互或需要运行证据时使用。
 ---
 
 # Reader 验证
