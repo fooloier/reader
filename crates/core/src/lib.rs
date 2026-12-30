@@ -170,16 +170,8 @@ impl Workspace {
         }
     }
     pub fn retain(&mut self, valid: impl Fn(BookId) -> bool) {
-        let mut seen = Vec::new();
-        self.tabs.retain(|id| {
-            valid(*id)
-                && if seen.contains(id) {
-                    false
-                } else {
-                    seen.push(*id);
-                    true
-                }
-        });
+        let mut seen = std::collections::HashSet::new();
+        self.tabs.retain(|id| valid(*id) && seen.insert(*id));
         if self.active.is_some_and(|id| !self.tabs.contains(&id)) {
             self.active = None;
         }

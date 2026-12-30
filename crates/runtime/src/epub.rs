@@ -1,8 +1,8 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use roxmltree::Node;
 use serde::Serialize;
-use std::{fs::File, path::Path, sync::Arc};
+use std::{borrow::Cow, fs::File, path::Path, sync::Arc};
 
 mod web;
 pub use web::{ORIGIN as WEB_ORIGIN, SCHEME as WEB_SCHEME, WebPublication, book_href};
@@ -26,7 +26,10 @@ pub struct EpubBook {
 
 impl EpubBook {
     pub fn open(path: &Path) -> Result<Self> {
-        let epub = rbook::Epub::read(File::open(path)?)?;
+        Self::from_epub(&rbook::Epub::read(File::open(path)?)?)
+    }
+
+    pub(crate) fn from_epub(epub: &rbook::Epub) -> Result<Self> {
         let mut chapters = Vec::new();
         let mut publication = WebPublication::default();
         let mut total = 0;
@@ -39,21 +42,18 @@ impl EpubBook {
             chapters.push(publication.add_chapter(&href, &content)?);
         }
         ensure!(!chapters.is_empty(), "EPUB 没有可阅读的章节");
-        let toc = epub
-            .toc()
-            .contents()
-            .map(|root| {
-                root.flatten()
-                    .filter_map(|e| {
-                        Some(TocEntry {
-                            title: e.label().into(),
-                            href: canonical_href(e.href()?.as_ref()),
-                            depth: e.depth().saturating_sub(1),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        let mut toc = Vec::new();
+        if let Some(root) = epub.toc().contents() {
+            for entry in root.flatten() {
+                if let Some(href) = entry.href() {
+                    toc.push(TocEntry {
+                        title: entry.label().into(),
+                        href: canonical_href(href.as_ref()),
+                        depth: entry.depth().saturating_sub(1),
+                    });
+                }
+            }
+        }
         publication.add_assets(epub.manifest())?;
         Ok(Self {
             chapters,
@@ -123,14 +123,19 @@ fn canonical_href(value: &str) -> String {
     result
 }
 
-fn xml_entities(content: &str) -> Result<String> {
+fn xml_entities(content: &str) -> Result<Cow<'_, str>> {
     ensure!(
         content.len() <= 32 * 1024 * 1024,
         "EPUB 章节超过 32 MiB 上限"
     );
+    if !content.contains('&') && !content.contains("<!") {
+        return Ok(Cow::Borrowed(content));
+    }
     let mut output = String::with_capacity(content.len());
     let mut rest = content;
-    while !rest.is_empty() {
+    while let Some(start) = rest.find(['<', '&']) {
+        output.push_str(&rest[..start]);
+        rest = &rest[start..];
         if rest.starts_with("<!--") || rest.starts_with("<![CDATA[") {
             let end = if rest.starts_with("<!--") {
                 "-->"
@@ -142,25 +147,18 @@ fn xml_entities(content: &str) -> Result<String> {
             rest = &rest[length..];
         } else if rest.starts_with("<!DOCTYPE") {
             let mut quote = None;
-            let mut end = None;
-            for (i, c) in rest.char_indices().skip(9) {
-                if let Some(q) = quote {
-                    if c == q {
-                        quote = None;
-                    }
-                } else {
-                    match c {
-                        '\'' | '"' => quote = Some(c),
-                        '[' => bail!("EPUB 不支持自定义 DTD 实体"),
-                        '>' => {
-                            end = Some(i + 1);
-                            break;
-                        }
-                        _ => {}
-                    }
+            let end = rest.char_indices().skip(9).find_map(|(i, c)| {
+                match (quote, c) {
+                    (None, '\'' | '"') => quote = Some(c),
+                    (Some(q), _) if c == q => quote = None,
+                    (None, '[' | '>') => return Some((i, c)),
+                    _ => {}
                 }
-            }
-            rest = &rest[end.context("EPUB DOCTYPE 未结束")?..];
+                None
+            });
+            let (end, c) = end.context("EPUB DOCTYPE 未结束")?;
+            ensure!(c == '>', "EPUB 不支持自定义 DTD 实体");
+            rest = &rest[end + 1..];
         } else if rest.starts_with('&') {
             let length = rest[1..]
                 .bytes()
@@ -168,26 +166,25 @@ fn xml_entities(content: &str) -> Result<String> {
                 .take_while(|c| c.is_ascii_alphanumeric())
                 .count()
                 + 1;
-            if rest.as_bytes().get(length) == Some(&b';') {
-                let entity = &rest[1..=length];
-                if let Some(&(a, b)) = markup5ever::data::NAMED_ENTITIES.get(entity) {
-                    output.push_str(&format!("&#{a};"));
-                    if b != 0 {
-                        output.push_str(&format!("&#{b};"));
-                    }
-                    rest = &rest[length + 1..];
-                    continue;
+            if rest.as_bytes().get(length) == Some(&b';')
+                && let Some(&(a, b)) = markup5ever::data::NAMED_ENTITIES.get(&rest[1..=length])
+            {
+                output.push_str(&format!("&#{a};"));
+                if b != 0 {
+                    output.push_str(&format!("&#{b};"));
                 }
+                rest = &rest[length + 1..];
+                continue;
             }
             output.push('&');
             rest = &rest[1..];
         } else {
-            let c = rest.chars().next().unwrap();
-            output.push(c);
-            rest = &rest[c.len_utf8()..];
+            output.push('<');
+            rest = &rest[1..];
         }
     }
-    Ok(output)
+    output.push_str(rest);
+    Ok(Cow::Owned(output))
 }
 
 fn parse_xhtml(content: &str) -> Result<roxmltree::Document<'_>> {
@@ -220,35 +217,24 @@ fn chapter_body<'doc, 'input>(
         .context("EPUB 章节缺少正文")
 }
 
-fn is_block(node: Node<'_, '_>) -> bool {
-    matches!(
-        node.tag_name().name(),
-        "p" | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "ul"
-            | "ol"
-            | "table"
-            | "blockquote"
-            | "pre"
-            | "hr"
-            | "div"
-            | "section"
-            | "article"
-            | "figure"
-            | "body"
-            | "main"
-            | "aside"
-            | "nav"
-            | "header"
-            | "footer"
-            | "dl"
-            | "dt"
-            | "dd"
-    )
+fn is_paragraph(node: Node<'_, '_>) -> bool {
+    const HEADINGS: &[&str] = &["h1", "h2", "h3", "h4", "h5", "h6"];
+    const BLOCKS: &[&str] = &["p", "ul", "ol", "table", "blockquote", "pre", "hr", "dt"];
+    let text = |tag: &str| HEADINGS.contains(&tag) || BLOCKS.contains(&tag);
+    const CONTAINERS: &[&str] = &["div", "section", "article", "figure", "dd"];
+    let tag = node.tag_name().name();
+    tag == "img"
+        || text(tag)
+        || (CONTAINERS.contains(&tag)
+            && !node.children().any(|child| {
+                let tag = child.tag_name().name();
+                text(tag)
+                    || CONTAINERS.contains(&tag)
+                    || matches!(
+                        tag,
+                        "body" | "main" | "aside" | "nav" | "header" | "footer" | "dl"
+                    )
+            }))
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@ mod empty;
 
 pub use bookmarks::bookmark_list;
 use ely_nsh_base::{
-    ButtonVariant, IconGlyph, IconVariant, Size as ElySize,
+    ButtonVariant, IconGlyph, Size as ElySize,
     motion::{animate, duration, state_transition},
     tokens::{
         color, font, icon as icon_tokens, motion, radius, size, space, stroke, text as type_scale,
@@ -11,12 +11,11 @@ use ely_nsh_base::{
 };
 pub use empty::{empty_message, import_button, open_book};
 use nsh_core::{
-    AccessibilityState, SvgPaint, TransformKind,
+    SvgPaint,
     canvas::{LineCap, LineJoin},
-    element::ImageSrc,
     prelude::*,
 };
-use reader_core::Format;
+use reader_core::{Book, Format};
 
 const CJK_TITLE_SIZE: Points = px(14.);
 const CJK_TITLE_LINE: Points = px(20.);
@@ -26,6 +25,18 @@ const CJK_BODY_LINE: Points = px(22.);
 const CJK_MUTED_LINE: Points = px(17.);
 const TOOLBAR_HEIGHT: Points = px(44.);
 const SIDE_PANEL_WIDTH: Points = px(316.);
+
+pub fn row() -> View {
+    view().flex_row().items_center()
+}
+
+pub fn centered() -> View {
+    view().flex_1().items_center().justify_center()
+}
+
+pub fn fill() -> View {
+    view().flex_1().min_h(px(0.))
+}
 
 pub fn hairline() -> AdaptiveColor {
     nsh_base::theme().color("divider").expect("divider")
@@ -45,13 +56,16 @@ pub fn section_title(title: &'static str) -> Text {
         .role(AccessibilityRole::Header)
 }
 
-pub fn title_text(value: impl IntoReactive<SharedString>) -> Text {
+fn title(value: impl IntoReactive<SharedString>) -> Text {
     text(value)
         .font_family(font::GROTESK)
         .font_weight(FontWeight::MEDIUM)
         .text_size(CJK_TITLE_SIZE)
         .line_height(CJK_TITLE_LINE)
-        .text_color(color::foreground)
+}
+
+pub fn title_text(value: impl IntoReactive<SharedString>) -> Text {
+    title(value).text_color(color::foreground)
 }
 
 pub fn heading_text(value: impl IntoReactive<SharedString>) -> Text {
@@ -96,15 +110,22 @@ pub fn mono_muted(value: impl IntoReactive<SharedString>) -> Text {
 
 pub fn accent_button(
     id: &str,
-    title: impl Into<SharedString>,
+    title: &'static str,
     on_press: impl Fn() + 'static,
+) -> ely_nsh_base::ButtonElement {
+    small_button(id, title, ButtonVariant::Accent).on_press(on_press)
+}
+
+fn small_button<M>(
+    id: &str,
+    title: impl nsh_core::element::IntoProp<SharedString, M>,
+    variant: ButtonVariant,
 ) -> ely_nsh_base::ButtonElement {
     ely_nsh_base::button()
         .test_id(id)
-        .label(title.into())
-        .variant(ButtonVariant::Accent)
+        .label(title)
+        .variant(variant)
         .size(ElySize::Small)
-        .on_press(on_press)
 }
 
 pub fn translate_button(on_press: impl Fn() + 'static) -> nsh_base::ButtonElement {
@@ -137,26 +158,15 @@ pub fn translate_button(on_press: impl Fn() + 'static) -> nsh_base::ButtonElemen
         })
         .focus_visible(|s| s.outline(stroke::FOCUS).outline_color(color::ring))
         .on_press(on_press)
-        .child(
-            text("翻译")
-                .font_family(font::GROTESK)
-                .font_weight(FontWeight::MEDIUM)
-                .text_size(CJK_TITLE_SIZE)
-                .line_height(CJK_TITLE_LINE),
-        )
+        .child(title("翻译"))
 }
 
-pub fn outline_button(
+pub fn outline_button<M>(
     id: &str,
-    title: impl Into<SharedString>,
+    title: impl nsh_core::element::IntoProp<SharedString, M>,
     on_press: impl Fn() + 'static,
 ) -> ely_nsh_base::ButtonElement {
-    ely_nsh_base::button()
-        .test_id(id)
-        .label(title.into())
-        .variant(ButtonVariant::Outline)
-        .size(ElySize::Small)
-        .on_press(on_press)
+    small_button(id, title, ButtonVariant::Outline).on_press(on_press)
 }
 
 pub fn format_badge(format: Format) -> impl IntoElement {
@@ -180,7 +190,7 @@ pub fn readout_pill(id: &str, value: impl IntoReactive<SharedString>) -> View {
         .child(mono_label(value).test_id(id))
 }
 
-pub fn tooltip_bubble(title: impl IntoReactive<SharedString>) -> nsh_base::TooltipElement {
+fn tooltip_bubble(title: impl IntoReactive<SharedString>) -> nsh_base::TooltipElement {
     let Easing::Bezier(x1, y1, x2, y2) = motion::OUT else {
         unreachable!()
     };
@@ -207,35 +217,24 @@ pub fn tooltip_bubble(title: impl IntoReactive<SharedString>) -> nsh_base::Toolt
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Glyph {
     Ely(IconGlyph),
-    ChevronRight,
-    Sidebar,
-    FitWidth,
-    Moon,
-    Sun,
-    Book,
+    Path(&'static str),
 }
 
 impl Glyph {
-    fn custom_path(self) -> Option<&'static str> {
-        match self {
-            Self::Ely(_) => None,
-            Self::ChevronRight => Some("M8.5 5L15.5 12L8.5 19"),
-            Self::Sidebar => Some("M4 5H20V19H4ZM9.5 5V19"),
-            Self::FitWidth => {
-                Some("M4 6V18M20 6V18M8 12H16M10.5 9.5L8 12L10.5 14.5M13.5 9.5L16 12L13.5 14.5")
-            }
-            Self::Moon => Some("M18.5 14.2A7 7 0 0 1 9.8 5.5A7.5 7.5 0 1 0 18.5 14.2Z"),
-            Self::Sun => Some(
-                "M8.5 12A3.5 3.5 0 1 0 15.5 12A3.5 3.5 0 1 0 8.5 12ZM12 3.5V5.5M12 18.5V20.5M3.5 12H5.5M18.5 12H20.5M6 6L7.4 7.4M16.6 16.6L18 18M18 6L16.6 7.4M7.4 16.6L6 18",
-            ),
-            Self::Book => Some(
-                "M4 6.5C6.5 5.5 9.5 5.5 12 7C14.5 5.5 17.5 5.5 20 6.5V18.5C17.5 17.5 14.5 17.5 12 19C9.5 17.5 6.5 17.5 4 18.5ZM12 7V19",
-            ),
-        }
-    }
+    pub const CHEVRON_RIGHT: Self = Self::Path("M8.5 5L15.5 12L8.5 19");
+    pub const SIDEBAR: Self = Self::Path("M4 5H20V19H4ZM9.5 5V19");
+    pub const FIT_WIDTH: Self =
+        Self::Path("M4 6V18M20 6V18M8 12H16M10.5 9.5L8 12L10.5 14.5M13.5 9.5L16 12L13.5 14.5");
+    pub const MOON: Self = Self::Path("M18.5 14.2A7 7 0 0 1 9.8 5.5A7.5 7.5 0 1 0 18.5 14.2Z");
+    pub const SUN: Self = Self::Path(
+        "M8.5 12A3.5 3.5 0 1 0 15.5 12A3.5 3.5 0 1 0 8.5 12ZM12 3.5V5.5M12 18.5V20.5M3.5 12H5.5M18.5 12H20.5M6 6L7.4 7.4M16.6 16.6L18 18M18 6L16.6 7.4M7.4 16.6L6 18",
+    );
+    pub const BOOK: Self = Self::Path(
+        "M4 6.5C6.5 5.5 9.5 5.5 12 7C14.5 5.5 17.5 5.5 20 6.5V18.5C17.5 17.5 14.5 17.5 12 19C9.5 17.5 6.5 17.5 4 18.5ZM12 7V19",
+    );
 }
 
-pub fn glyph_view(glyph: impl Fn() -> Glyph + 'static, side: f32) -> impl IntoElement {
+fn glyph_view(glyph: impl Fn() -> Glyph + 'static, side: f32) -> impl IntoElement {
     let side = px(side);
     dynamic(move || match glyph() {
         Glyph::Ely(g) => ely_nsh_base::icon()
@@ -248,7 +247,7 @@ pub fn glyph_view(glyph: impl Fn() -> Glyph + 'static, side: f32) -> impl IntoEl
                 ElySize::Large
             })
             .into_element(),
-        custom => canvas(move || {
+        Glyph::Path(path) => canvas(move || {
             let scale = side.0 / icon_tokens::GRID.0;
             Painter::new()
                 .scale(scale, scale)
@@ -256,7 +255,7 @@ pub fn glyph_view(glyph: impl Fn() -> Glyph + 'static, side: f32) -> impl IntoEl
                 .line_cap(LineCap::Round)
                 .line_join(LineJoin::Round)
                 .stroke_style_from_view(SvgPaint::CurrentColor)
-                .stroke_svg(custom.custom_path().unwrap())
+                .stroke_svg(path)
         })
         .size(side)
         .flex_shrink_0()
@@ -304,11 +303,40 @@ pub fn chapter_edge(edge: Signal<ChapterEdge>, forward: bool) -> impl IntoElemen
                 .when(!forward, |arrow| {
                     arrow.rotate(Radians(std::f32::consts::PI))
                 })
-                .child(glyph_view(|| Glyph::ChevronRight, size::ICON.0)),
+                .child(glyph_view(|| Glyph::CHEVRON_RIGHT, size::ICON.0)),
         )
 }
 
+impl From<IconGlyph> for Glyph {
+    fn from(icon: IconGlyph) -> Self {
+        Self::Ely(icon)
+    }
+}
+
 pub fn tool_button(
+    id: &str,
+    title: &'static str,
+    glyph: impl Into<Glyph>,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    let glyph = glyph.into();
+    tool(id, title, move || glyph, on_press)
+}
+
+pub fn toggle_button(
+    id: &str,
+    target: impl Fn() -> (&'static str, Glyph) + 'static,
+    on_press: impl Fn() + 'static,
+) -> nsh_base::ButtonElement {
+    let target = computed(target);
+    tool(id, move || target.get().0, move || target.get().1, on_press)
+}
+
+pub fn close_button(id: &str, on_press: impl Fn() + 'static) -> nsh_base::ButtonElement {
+    tool_button(id, "关闭", IconGlyph::Close, on_press)
+}
+
+fn tool(
     id: &str,
     title: impl IntoReactive<SharedString>,
     glyph: impl Fn() -> Glyph + 'static,
@@ -369,10 +397,9 @@ pub fn brand_mark() -> View {
 }
 
 pub fn tab_group(selected: impl Fn() -> bool + Copy + 'static) -> View {
-    state_transition(view())
+    let fill = move |inactive| if selected() { color::card() } else { inactive };
+    state_transition(row())
         .group()
-        .flex_row()
-        .items_center()
         .h(size::CONTROL)
         .rounded(|| nsh_base::theme().radius)
         .border(stroke::HAIRLINE)
@@ -383,22 +410,8 @@ pub fn tab_group(selected: impl Fn() -> bool + Copy + 'static) -> View {
                 AdaptiveColor::TRANSPARENT
             }
         })
-        .bg(move || {
-            if selected() {
-                color::card()
-            } else {
-                AdaptiveColor::TRANSPARENT
-            }
-        })
-        .hover(move |s| {
-            s.bg(move || {
-                if selected() {
-                    color::card()
-                } else {
-                    color::muted()
-                }
-            })
-        })
+        .bg(move || fill(AdaptiveColor::TRANSPARENT))
+        .hover(move |s| s.bg(move || fill(color::muted())))
         .overflow_hidden()
 }
 
@@ -469,10 +482,8 @@ pub fn tab_close_button(
 }
 
 pub fn toolbar_strip() -> View {
-    view()
-        .flex_row()
+    row()
         .flex_shrink_0()
-        .items_center()
         .gap(space::S2)
         .h(TOOLBAR_HEIGHT)
         .px(space::S3)
@@ -482,7 +493,7 @@ pub fn toolbar_strip() -> View {
 }
 
 pub fn toolbar_group() -> View {
-    view().flex_row().items_center().gap(space::S1)
+    row().gap(space::S1)
 }
 
 pub fn toolbar_divider() -> impl IntoElement {
@@ -491,11 +502,22 @@ pub fn toolbar_divider() -> impl IntoElement {
         .my(space::S2)
 }
 
-pub fn notice(
-    message: impl Fn() -> SharedString + Copy + 'static,
-    warning: impl Fn() -> bool + Copy + 'static,
-    dismiss: impl Fn() + 'static,
-) -> View {
+#[derive(Clone, PartialEq)]
+pub struct Notice {
+    pub warning: bool,
+    pub message: SharedString,
+}
+
+pub fn notice(status: Signal<Option<Notice>>) -> View {
+    let message = move || status.get().map(|n| n.message).unwrap_or_default();
+    let warning = move || status.with(|n| n.as_ref().is_some_and(|n| n.warning));
+    let icon = move || {
+        if warning() {
+            IconGlyph::Alert
+        } else {
+            IconGlyph::File
+        }
+    };
     let offset = animated_value(0.);
     if !reduce_motion() {
         offset.keyframes(
@@ -503,13 +525,11 @@ pub fn notice(
             KeyframeTiming::new(motion::BASE).easing(motion::OUT),
         );
     }
-    view()
+    row()
         .test_id("app-status")
         .accessible(true)
         .role(AccessibilityRole::Alert)
         .label(message)
-        .flex_row()
-        .items_center()
         .gap(space::S3)
         .pl(space::S4)
         .pr(space::S3)
@@ -527,30 +547,14 @@ pub fn notice(
                         color::muted_foreground()
                     }
                 })
-                .child(glyph_view(
-                    move || {
-                        Glyph::Ely(if warning() {
-                            IconGlyph::Alert
-                        } else {
-                            IconGlyph::File
-                        })
-                    },
-                    size::ICON_SMALL.0,
-                )),
+                .child(glyph_view(move || icon().into(), size::ICON_SMALL.0)),
         )
         .child(body_text(message).flex_1())
-        .child(tool_button(
-            "dismiss-status",
-            "关闭",
-            || Glyph::Ely(IconGlyph::Close),
-            dismiss,
-        ))
+        .child(close_button("dismiss-status", move || status.set(None)))
 }
 
 pub fn panel_header(title: &'static str, close_id: &str, on_close: impl Fn() + 'static) -> View {
-    view()
-        .flex_row()
-        .items_center()
+    row()
         .gap(space::S2)
         .h(size::PANEL_HEADER)
         .pl(space::S4)
@@ -564,12 +568,7 @@ pub fn panel_header(title: &'static str, close_id: &str, on_close: impl Fn() + '
                 .flex_1()
                 .role(AccessibilityRole::Header),
         )
-        .child(tool_button(
-            close_id,
-            "关闭",
-            || Glyph::Ely(IconGlyph::Close),
-            on_close,
-        ))
+        .child(close_button(close_id, on_close))
 }
 
 pub fn side_panel(
@@ -590,7 +589,7 @@ pub fn side_panel(
         .when(right_border, |v| v.border_r(stroke::HAIRLINE))
         .when(!right_border, |v| v.border_l(stroke::HAIRLINE))
         .child(panel_header(title, close_id, on_close))
-        .child(view().flex_1().min_h(px(0.)).child(body))
+        .child(fill().child(body))
 }
 
 pub fn book_card_frame(width: impl Fn() -> f32 + 'static) -> View {
@@ -631,18 +630,18 @@ pub fn cover_placeholder(width: f32, height: f32) -> View {
             view()
                 .pl(px(spine / 2.))
                 .text_color(color::muted_foreground)
-                .child(glyph_view(|| Glyph::Book, if compact { 15. } else { 28. })),
+                .child(glyph_view(|| Glyph::BOOK, if compact { 15. } else { 28. })),
         )
 }
 
 pub fn book_title_button(
-    id: &str,
-    title: SharedString,
+    book: &Book,
     prominent: bool,
     on_press: impl Fn() + 'static,
 ) -> nsh_base::ButtonElement {
+    let title = SharedString::from(book.display_title.clone());
     state_transition(nsh_base::button())
-        .test_id(id)
+        .test_id(&format!("open-{}", book.id.0))
         .accessibility_label(Some(title.clone()))
         .on_press(on_press)
         .h(size::CONTROL)
@@ -662,134 +661,12 @@ pub fn book_title_button(
         )
 }
 
-pub fn auto_focus_text_field(
-    id: &str,
-    label_text: &'static str,
-    value: Signal<String>,
-    invalid: Signal<bool>,
-    hint_text: impl Fn() -> SharedString + 'static,
-    on_change: impl Fn(&str) + 'static,
-    on_submit: impl Fn(&str) + 'static,
-) -> View {
-    let focused = signal(false);
-    let mark = animated_value(0.0);
-    effect(move || {
-        animate(
-            &mark,
-            if focused.get() { 1.0 } else { 0.0 },
-            motion::FAST,
-            motion::OUT,
-        )
-    });
-    let offset = animated_value(0.0);
-    effect(move || {
-        if invalid.get() && !reduce_motion() {
-            let d = space::S1.0;
-            offset.keyframes(
-                [
-                    Keyframe::new(0.0),
-                    Keyframe::new(-d),
-                    Keyframe::new(d),
-                    Keyframe::new(-d / 2.0),
-                    Keyframe::new(0.0),
-                ],
-                KeyframeTiming::new(motion::SLOW).easing(motion::OUT),
-            );
-        }
-    });
-    let field = nsh_base::input()
-        .test_id(id)
-        .label(label_text)
-        .auto_focus(true)
-        .value(value)
-        .accessibility_state(move || AccessibilityState {
-            invalid: invalid.get(),
-            ..AccessibilityState::default()
-        })
-        .flex_grow(1.0)
-        .flex_shrink(1.0)
-        .min_w(space::S0)
-        .h_full()
-        .font_family(type_scale::INPUT.font)
-        .font_weight(FontWeight(type_scale::INPUT.weight))
-        .text_size(type_scale::INPUT.size)
-        .text_color(color::card_foreground)
-        .caret_color(move || nsh_core::prelude::color(color::ring()))
-        .on_focus(move || focused.set(true))
-        .on_blur(move || focused.set(false))
-        .on_change(on_change)
-        .on_submit(on_submit);
-    view()
-        .gap(space::S1)
-        .child(
-            view()
-                .flex_row()
-                .items_center()
-                .gap(space::S2)
-                .child(mono_label(label_text).uppercase())
-                .child(
-                    view()
-                        .size(space::S2)
-                        .rounded(radius::PILL)
-                        .bg(color::accent)
-                        .bind_transform(TransformKind::Scale, &mark),
-                ),
-        )
-        .child(
-            state_transition(view())
-                .flex_row()
-                .items_center()
-                .gap(space::S2)
-                .h(size::CONTROL)
-                .px(space::S3)
-                .rounded(radius::MICRO)
-                .border(stroke::BORDER)
-                .bg(color::card)
-                .border_color(move || {
-                    if invalid.get() {
-                        color::destructive()
-                    } else {
-                        color::input()
-                    }
-                })
-                .focus_within(|s| s.border_color(color::ring))
-                .bind_transform(TransformKind::TranslateX, &offset)
-                .child(field)
-                .child(dynamic(move || {
-                    invalid.get().then(|| {
-                        ely_nsh_base::icon()
-                            .glyph(IconGlyph::Alert)
-                            .variant(IconVariant::Accent)
-                            .size(ElySize::Small)
-                    })
-                })),
-        )
-        .child(dynamic(move || {
-            let msg = hint_text();
-            (!msg.is_empty()).then(|| {
-                muted_text(msg).text_color(move || {
-                    if invalid.get() {
-                        color::destructive()
-                    } else {
-                        color::muted_foreground()
-                    }
-                })
-            })
-        }))
-}
-
 pub fn zoom_percent(zoom: f32) -> i32 {
     (zoom * 100.0).round() as i32
 }
 
 pub fn zoom_ratio(zoom: f32) -> f64 {
     f64::from(zoom_percent(zoom)) / 100.0
-}
-
-pub fn decoded_image(bytes: &[u8]) -> Option<(ImageSrc, u32, u32)> {
-    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
-    let (w, h) = img.dimensions();
-    Some((ImageSrc::rgba(w, h, img.into_raw()), w, h))
 }
 
 pub mod pdf_colors {

@@ -1,7 +1,7 @@
 use super::{Chapter, canonical_href, chapter_body, parse_xhtml, xml_entities};
 use anyhow::{Context, Result, ensure};
 use rbook::epub::manifest::EpubManifest;
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, fmt::Write, sync::Arc};
 
 pub const SCHEME: &str = "reader-epub";
 pub const ORIGIN: &str = "reader-epub://book";
@@ -38,36 +38,37 @@ impl WebPublication {
             .filter_map(|node| node.attribute("id").or_else(|| node.attribute("name")))
             .collect();
         let mut anchors = vec![String::new()];
-        let mut edits = Vec::new();
+        let block_bytes = r#" data-reader-block="100000""#.len();
+        let mut markup =
+            String::with_capacity(content.len() + body.descendants().len() * block_bytes);
+        let mut cursor = 0;
         let mut ordinal = 0;
-        for node in body.descendants().filter(|node| node.is_element()) {
+        let body = body.range();
+        for node in doc.descendants() {
+            let range = node.range();
             let tag = node.tag_name().name();
+            let remove = node.is_pi()
+                || (tag.eq_ignore_ascii_case("link")
+                    && !node.attribute("rel").is_some_and(|rel| {
+                        rel.eq_ignore_ascii_case("stylesheet")
+                            || rel.eq_ignore_ascii_case("alternate stylesheet")
+                    }))
+                || (tag.eq_ignore_ascii_case("meta")
+                    && node
+                        .attributes()
+                        .any(|attr| attr.name().eq_ignore_ascii_case("http-equiv")));
+            if remove && range.start >= cursor {
+                markup.push_str(&content[cursor..range.start]);
+                cursor = range.end;
+            }
+            if !node.is_element() || !body.contains(&range.start) {
+                continue;
+            }
             let id = node
                 .attribute("id")
-                .or_else(|| {
-                    node.has_tag_name("a")
-                        .then(|| node.attribute("name"))
-                        .flatten()
-                })
+                .or_else(|| node.attribute("name").filter(|_| node.has_tag_name("a")))
                 .filter(|id| !id.is_empty());
-            let paragraph = matches!(
-                tag,
-                "p" | "h1"
-                    | "h2"
-                    | "h3"
-                    | "h4"
-                    | "h5"
-                    | "h6"
-                    | "ul"
-                    | "ol"
-                    | "table"
-                    | "blockquote"
-                    | "pre"
-                    | "hr"
-                    | "img"
-                    | "dt"
-            ) || (matches!(tag, "div" | "section" | "article" | "figure" | "dd")
-                && !node.children().any(super::is_block));
+            let paragraph = super::is_paragraph(node);
             if id.is_none() && !paragraph {
                 continue;
             }
@@ -79,41 +80,17 @@ impl WebPublication {
                 key
             });
             ordinal += usize::from(paragraph);
-            let start = node.range().start + 1;
-            let end = start
-                + content[start..]
-                    .find([' ', '\n', '\r', '\t', '/', '>'])
-                    .context("EPUB 标签无效")?;
-            edits.push((
-                end..end,
-                format!(" data-reader-block=\"{}\"", anchors.len()),
-            ));
-            anchors.push(anchor);
-        }
-        let mut markup = String::with_capacity(content.len());
-        let mut cursor = 0;
-        for node in doc.descendants().filter(|node| {
-            let tag = node.tag_name().name();
-            node.is_pi()
-                || (tag.eq_ignore_ascii_case("link")
-                    && !node.attribute("rel").is_some_and(|rel| {
-                        rel.eq_ignore_ascii_case("stylesheet")
-                            || rel.eq_ignore_ascii_case("alternate stylesheet")
-                    }))
-                || (tag.eq_ignore_ascii_case("meta")
-                    && node
-                        .attributes()
-                        .any(|attr| attr.name().eq_ignore_ascii_case("http-equiv")))
-        }) {
-            edits.push((node.range(), String::new()));
-        }
-        edits.sort_by_key(|(range, _)| range.start);
-        for (range, replacement) in edits {
             if range.start >= cursor {
-                markup.push_str(&content[cursor..range.start]);
-                markup.push_str(&replacement);
-                cursor = range.end;
+                let start = range.start + 1;
+                let end = start
+                    + content[start..]
+                        .find([' ', '\n', '\r', '\t', '/', '>'])
+                        .context("EPUB 标签无效")?;
+                markup.push_str(&content[cursor..end]);
+                write!(markup, " data-reader-block=\"{}\"", anchors.len())?;
+                cursor = end;
             }
+            anchors.push(anchor);
         }
         markup.push_str(&content[cursor..]);
         self.resources
@@ -127,10 +104,10 @@ impl WebPublication {
     pub(super) fn add_assets(&mut self, manifest: EpubManifest<'_>) -> Result<()> {
         let mut total = 0;
         for entry in manifest.iter() {
-            let href = canonical_href(entry.href().as_ref());
             let Some(mime) = asset_type(entry.media_type()) else {
                 continue;
             };
+            let href = canonical_href(entry.href().as_ref());
             if !is_package_path(&href) || self.resources.contains_key(&href) {
                 continue;
             }

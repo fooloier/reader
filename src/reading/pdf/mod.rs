@@ -3,7 +3,7 @@ mod raster;
 #[path = "text.rs"]
 mod text_layer;
 
-use super::{Document as BookDocument, Reading};
+use super::Reading;
 use crate::{ui, ui::pdf_colors};
 use anyhow::{Result, ensure};
 use ely_nsh_base::{BannerVariant, tokens::stroke};
@@ -14,7 +14,7 @@ use nsh_core::{
 };
 use reader_core::PdfSettings;
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     path::Path,
     rc::Rc,
     sync::{Arc, OnceLock},
@@ -56,16 +56,12 @@ impl Pdf {
         );
         let width = sizes.iter().map(|p| p.0).fold(0., f32::max);
         let mut bottom = 0.;
-        let tops = sizes
-            .iter()
-            .map(|(_, height)| {
-                let top = bottom;
-                bottom += height + GAP;
-                top
-            })
-            .collect();
-        let outline = outline::outline(&doc);
-        let links = outline::page_links(&doc);
+        let mut tops = Vec::with_capacity(sizes.len());
+        for &(_, height) in &sizes {
+            tops.push(bottom);
+            bottom += height + GAP;
+        }
+        let (outline, links) = outline::navigation(&doc);
         let texts = (0..sizes.len()).map(|_| OnceLock::new()).collect();
         Ok(Self {
             document: doc,
@@ -91,42 +87,35 @@ impl Pdf {
 }
 
 struct Pane {
-    book: Arc<BookDocument>,
+    pdf: Arc<Pdf>,
     reading: Rc<Reading>,
-    pages: RefCell<raster::Pages>,
+    pages: raster::Pages,
     vertical: ElementRef,
-    selection: Signal<Option<(PagePoint, PagePoint)>>,
+    selection: Signal<Option<DocumentSelection>>,
     offset: Cell<f32>,
     horizontal_offset: Cell<f32>,
     measured: Signal<(f32, f32)>,
     origin: Cell<Point<Points>>,
     pending: Cell<Option<(usize, f32)>>,
-    visible: Signal<(usize, usize)>,
+    visible: Signal<(usize, usize, f32)>,
     gesture: Cell<u64>,
     dragging: Cell<bool>,
 }
 
 impl Pane {
-    fn pdf(&self) -> &Pdf {
-        let BookDocument::Pdf(pdf) = self.book.as_ref() else {
-            unreachable!()
-        };
-        pdf
-    }
-
     fn width(&self, scale: f32, viewport: f32) -> f32 {
-        (self.pdf().width * scale + 2. * INSET).max(viewport)
+        (self.pdf.width * scale + 2. * INSET).max(viewport)
     }
 
     fn top(&self, page: usize, scale: f32) -> f32 {
-        INSET + self.pdf().tops[page] * scale
+        INSET + self.pdf.tops[page] * scale
     }
 
     fn location(&self) -> (usize, f32) {
         if let Some(target) = self.pending.get() {
             return target;
         }
-        let pdf = self.pdf();
+        let pdf = &self.pdf;
         let z = self.reading.zoom.get_untracked();
         let y = (self.offset.get() - INSET) / z;
         let page = pdf.page_at(y);
@@ -142,7 +131,7 @@ impl Pane {
             let offset = if page == 0 && fraction == 0. {
                 0.
             } else {
-                self.top(page, z) + self.pdf().sizes[page].1 * z * fraction
+                self.top(page, z) + self.pdf.sizes[page].1 * z * fraction
             };
             self.vertical.scroll_to_offset(px(offset), false);
             if offset == 0. {
@@ -152,7 +141,7 @@ impl Pane {
     }
 
     fn refresh(&self) {
-        let pdf = self.pdf();
+        let pdf = &self.pdf;
         let z = self.reading.zoom.get_untracked();
         let viewport = self.measured.get_untracked();
         if viewport.1 <= 0. {
@@ -163,15 +152,14 @@ impl Pane {
         let last = pdf.page_at((y + viewport.1) / z);
         let start = first.saturating_sub(1);
         let end = (last + 2).min(pdf.sizes.len());
-        self.visible.set((start, end));
-        self.pages.borrow_mut().show(start..end, z);
+        self.visible.set((start, end, z));
     }
 
     fn scrolled(&self, e: &ScrollEvent) {
         let old = self.offset.replace(e.offset.y.0);
         let z = self.reading.zoom.get_untracked();
         if let Some((page, fraction)) = self.pending.get() {
-            let target = (self.top(page, z) + self.pdf().sizes[page].1 * z * fraction)
+            let target = (self.top(page, z) + self.pdf.sizes[page].1 * z * fraction)
                 .min((e.content_size.height.0 - e.size.height.0).max(0.));
             if (target - e.offset.y.0).abs() < 2. {
                 self.pending.set(None);
@@ -183,7 +171,7 @@ impl Pane {
         self.refresh();
         if self.pending.get().is_none() {
             let (page, fraction) = self.location();
-            self.reading.record_pdf(page, fraction);
+            self.reading.record(page, 0, fraction);
         }
     }
 
@@ -195,7 +183,7 @@ impl Pane {
     }
 
     fn hit(&self, point: Point<Points>) -> PagePoint {
-        let pdf = self.pdf();
+        let pdf = &self.pdf;
         let scale = self.reading.zoom.get_untracked();
         let origin = self.origin.get();
         let y = (point.y.0 - origin.y.0 + self.offset.get() - INSET) / scale;
@@ -213,26 +201,20 @@ impl Pane {
         }
     }
 
-    fn page(self: &Rc<Self>, i: usize) -> impl IntoElement + use<> {
-        let (w, h) = self.pdf().sizes[i];
-        let z = self.reading.zoom;
+    fn page(&self, i: usize, scale: f32) -> impl IntoElement + use<> {
+        let (w, h) = self.pdf.sizes[i];
         let measured = self.measured;
-        let src = self.pages.borrow().images[i];
-        let reader = self.clone();
-        let column_width = self.pdf().width;
-        let top = self.pdf().tops[i];
+        let src = self.pages.image(i, scale);
+        let selection = self.selection;
+        let pdf = self.pdf.clone();
+        let column_width = self.pdf.width * scale + 2. * INSET;
         view()
             .test_id(&format!("pdf-page-{i}"))
             .absolute()
-            .left(move || {
-                px(
-                    ((column_width * z.get() + 2. * INSET).max(measured.get().0) - w * z.get())
-                        / 2.,
-                )
-            })
-            .top(move || px(INSET + top * z.get()))
-            .w(move || px(w * z.get()))
-            .h(move || px(h * z.get()))
+            .left(move || px((column_width.max(measured.get().0) - w * scale) / 2.))
+            .top(px(self.top(i, scale)))
+            .w(px(w * scale))
+            .h(px(h * scale))
             .bg(pdf_colors::paper())
             .child(image(move || src.get()).w_full().h_full())
             .child(
@@ -244,28 +226,25 @@ impl Pane {
                     .pointer_events(PointerEvents::None),
             )
             .child(dynamic(move || {
-                let mut marks = Vec::new();
-                if let Some((anchor, head)) = reader.selection.get() {
-                    let s = DocumentSelection { anchor, head };
-                    if s.pages().contains(&i)
-                        && let Some(text) = reader.pdf().text(i)
-                        && let Some(runs) = s.runs_on(i, text)
-                    {
-                        let scale = z.get();
-                        for r in text.rects_for_runs(runs) {
-                            marks.push(
-                                view()
-                                    .absolute()
-                                    .left(px(r.x * w * scale))
-                                    .top(px(r.y * h * scale))
-                                    .w(px(r.w * w * scale))
-                                    .h(px(r.h * h * scale))
-                                    .bg(pdf_colors::selection()),
-                            );
-                        }
-                    }
-                }
-                marks
+                let Some(s) = selection.get().filter(|s| s.pages().contains(&i)) else {
+                    return Vec::new();
+                };
+                let Some(text) = pdf.text(i) else {
+                    return Vec::new();
+                };
+                s.runs_on(i, text)
+                    .into_iter()
+                    .flat_map(|range| text.rects_for_runs(range))
+                    .map(|r| {
+                        view()
+                            .absolute()
+                            .left(px(r.x * w * scale))
+                            .top(px(r.y * h * scale))
+                            .w(px(r.w * w * scale))
+                            .h(px(r.h * h * scale))
+                            .bg(pdf_colors::selection())
+                    })
+                    .collect()
             }))
     }
 
@@ -273,13 +252,13 @@ impl Pane {
         if !self.dragging.replace(false) {
             return;
         }
-        let Some((anchor, _)) = self.selection.get_untracked() else {
+        let Some(DocumentSelection { anchor, .. }) = self.selection.get_untracked() else {
             return;
         };
         let head = self.hit(event.page);
         if head == anchor {
             self.selection.set(None);
-            if let Some(link) = self.pdf().links[head.page].iter().find(|l| {
+            if let Some(link) = self.pdf.links[head.page].iter().find(|l| {
                 (l.x..=l.x + l.w).contains(&head.point.x)
                     && (l.y..=l.y + l.h).contains(&head.point.y)
             }) {
@@ -292,20 +271,14 @@ impl Pane {
             }
             return;
         }
-        self.selection.set(Some((anchor, head)));
         let selection = DocumentSelection { anchor, head };
-        let book = self.book.clone();
+        self.selection.set(Some(selection));
+        let pdf = self.pdf.clone();
         let pane = self.clone();
         let gesture = self.gesture.get();
         let point = event.page;
         spawn(async move {
-            let result = blocking(move || {
-                let BookDocument::Pdf(pdf) = book.as_ref() else {
-                    unreachable!()
-                };
-                selection.text(|i| pdf.text(i))
-            })
-            .await;
+            let result = blocking(move || selection.text(|i| pdf.text(i))).await;
             if pane.gesture.get() == gesture
                 && let Ok((raw, body, context)) = result
             {
@@ -317,18 +290,15 @@ impl Pane {
     }
 }
 
-pub fn pane(reader: Rc<Reading>, book: Arc<BookDocument>) -> impl IntoElement {
-    let BookDocument::Pdf(pdf) = book.as_ref() else {
-        unreachable!()
-    };
+pub fn pane(reader: Rc<Reading>, pdf: Arc<Pdf>) -> impl IntoElement {
     let (_, page, _) = reader.navigation.get_untracked();
-    let fraction = reader.pdf_fraction.get();
+    let fraction = reader.fraction.get();
     let pages = raster::Pages::new(pdf.document.clone());
     let error = pages.error;
     let pane = Rc::new(Pane {
-        book,
+        pdf,
         reading: reader.clone(),
-        pages: RefCell::new(pages),
+        pages,
         vertical: element_ref(),
         selection: signal(None),
         offset: Cell::new(0.),
@@ -336,129 +306,108 @@ pub fn pane(reader: Rc<Reading>, book: Arc<BookDocument>) -> impl IntoElement {
         measured: signal((0., 0.)),
         origin: Cell::new(Point::default()),
         pending: Cell::new(Some((page, fraction))),
-        visible: signal((0, 0)),
+        visible: signal((0, 0, 0.)),
         gesture: Cell::new(0),
         dragging: Cell::new(false),
     });
-    let mode = reader.pdf_mode;
-    effect({
-        let pane = pane.clone();
-        move || {
-            let (width, height) = pane.measured.get();
-            if width <= 1. || height <= 1. {
-                return;
-            }
-            let page = pane.location().0;
-            let pdf = pane.pdf();
-            let z = match mode.get() {
-                PdfSettings::FitWidth => (width - 2. * INSET - 8.) / pdf.width,
-                PdfSettings::FitPage => {
-                    let (w, h) = pdf.sizes[page];
-                    ((width - 2. * INSET - 8.) / w).min((height - 2. * INSET) / h)
-                }
-                PdfSettings::Zoom(z) => z,
-            }
-            .clamp(0.25, 4.);
-            if z != pane.reading.zoom.get_untracked() {
-                pane.pending.set(Some(pane.location()));
-                pane.clear_selection();
-                pane.reading.zoom.set(z);
-            }
-            pane.restore();
-            pane.refresh();
+    let vertical = pane.vertical;
+    let measured = pane.measured;
+    let visible = pane.visible;
+    let zoom = reader.zoom;
+    let pane = stored(pane);
+    effect(move || {
+        let (width, height) = measured.get();
+        if width <= 1. || height <= 1. {
+            return;
         }
-    });
-    effect({
-        let pane = pane.clone();
-        move || {
-            let (epoch, page, _) = pane.reading.navigation.get();
-            if epoch == 0 {
-                return;
+        let pane = pane.get();
+        let location = pane.location();
+        let available = width - 2. * INSET - 8.;
+        let z = match pane.reading.pdf_mode.get() {
+            PdfSettings::FitWidth => available / pane.pdf.width,
+            PdfSettings::FitPage => {
+                let (w, h) = pane.pdf.sizes[location.0];
+                (available / w).min((height - 2. * INSET) / h)
             }
+            PdfSettings::Zoom(z) => z,
+        }
+        .clamp(0.25, 4.);
+        if z != zoom.get_untracked() {
+            pane.pending.set(Some(location));
+            pane.clear_selection();
+            zoom.set(z);
+        }
+        pane.restore();
+        pane.refresh();
+    });
+    effect(move || {
+        let pane = pane.get();
+        let (epoch, page, _) = pane.reading.navigation.get();
+        if epoch != 0 {
             pane.pending.set(Some((page, 0.)));
             pane.clear_selection();
             pane.restore();
         }
     });
-    let z = reader.zoom;
-    let width = pane.measured;
+    let width = move || px(pane.get().width(zoom.get(), measured.get().0));
+    let pages = move || {
+        let (start, end, scale) = visible.get();
+        (start..end).map(|i| (i, scale)).collect::<Vec<_>>()
+    };
     let content = view()
         .flex_shrink_0()
-        .w({
-            let p = pane.clone();
-            move || px(p.width(z.get(), width.get().0))
+        .w(width)
+        .h(move || {
+            let scale = zoom.get();
+            let p = pane.get();
+            let last = p.pdf.sizes.len() - 1;
+            px((p.pdf.bottom * scale + 2. * INSET).max(p.top(last, scale) + measured.get().1))
         })
-        .h({
-            let p = pane.clone();
-            move || {
-                let scale = z.get();
-                let pdf = p.pdf();
-                let last = pdf.sizes.len() - 1;
-                px((pdf.bottom * scale + 2. * INSET).max(p.top(last, scale) + width.get().1))
-            }
-        })
-        .on_layout({
-            let p = pane.clone();
-            move |_: &Bounds<Points>| p.restore()
-        })
-        .child(dynamic({
-            let p = pane.clone();
-            move || {
-                let (start, end) = p.visible.get();
-                (start..end).map(|page| p.page(page)).collect::<Vec<_>>()
-            }
-        }))
+        .on_layout(move |_: &Bounds<Points>| pane.get().restore())
+        .child(each(
+            pages,
+            |&(i, scale): &(usize, f32)| (i, scale.to_bits()),
+            move |item, _| {
+                let (i, scale) = item.get_untracked();
+                pane.get().page(i, scale)
+            },
+        ))
         .claim_touches(TouchClaim::on_start())
-        .on_responder_grant({
-            let p = pane.clone();
-            move |e: &ResponderEvent| {
-                p.clear_selection();
-                p.dragging.set(true);
-                let hit = p.hit(e.page);
-                p.selection.set(Some((hit, hit)));
+        .on_responder_grant(move |e: &ResponderEvent| {
+            let p = pane.get();
+            p.clear_selection();
+            p.dragging.set(true);
+            let anchor = p.hit(e.page);
+            p.selection.set(Some(DocumentSelection {
+                anchor,
+                head: anchor,
+            }));
+        })
+        .on_responder_move(move |e: &ResponderEvent| {
+            let p = pane.get();
+            if p.dragging.get()
+                && let Some(mut s) = p.selection.get_untracked()
+            {
+                s.head = p.hit(e.page);
+                p.selection.set(Some(s));
             }
         })
-        .on_responder_move({
-            let p = pane.clone();
-            move |e: &ResponderEvent| {
-                if p.dragging.get()
-                    && let Some((anchor, _)) = p.selection.get_untracked()
-                {
-                    p.selection.set(Some((anchor, p.hit(e.page))));
-                }
-            }
-        })
-        .on_responder_release({
-            let p = pane.clone();
-            move |e: &ResponderEvent| p.release(e)
-        });
-    let vertical = super::scroll::vertical(pane.vertical)
+        .on_responder_release(move |e: &ResponderEvent| pane.get().release(e));
+    let vertical = super::scroll::vertical(vertical)
         .test_id("pdf-reading-viewport")
-        .w({
-            let p = pane.clone();
-            move || px(p.width(z.get(), width.get().0))
-        })
+        .w(width)
         .h_full()
         .child(content)
-        .on_scroll({
-            let p = pane.clone();
-            move |e: &ScrollEvent| p.scrolled(e)
-        });
+        .on_scroll(move |e: &ScrollEvent| pane.get().scrolled(e));
     let viewport = element_ref();
     let wheel_remainder = stored(0_f32);
-    view()
-        .flex_1()
-        .min_h(px(0.))
+    ui::fill()
         .bg(|| nsh_base::theme().color("pdf-canvas").expect("pdf-canvas"))
         .on_wheel(move |event: &WheelEvent| {
-            if !event.modifiers.ctrl {
+            let (true, WheelDelta::Lines(lines)) = (event.modifiers.ctrl, event.delta) else {
                 return;
-            }
-            let notches = match event.delta {
-                WheelDelta::Lines(lines) => lines.y,
-                WheelDelta::Points(_) => return,
             };
-            let delta = wheel_remainder.get() - notches;
+            let delta = wheel_remainder.get() - lines.y;
             wheel_remainder.replace(delta.fract());
             let steps = delta.trunc() as i32;
             if steps != 0 {
@@ -474,20 +423,17 @@ pub fn pane(reader: Rc<Reading>, book: Arc<BookDocument>) -> impl IntoElement {
                 .horizontal()
                 .flex_1()
                 .element_ref(&viewport)
-                .on_layout({
-                    let p = pane.clone();
-                    move |b: &Bounds<Points>| {
-                        p.measured.set((b.size.width.0, b.size.height.0));
-                        let p = p.clone();
-                        let measure = viewport.measure();
-                        spawn(async move {
-                            if let Some(layout) = measure.await {
-                                p.origin.set(layout.page);
-                            }
-                        });
-                    }
+                .on_layout(move |b: &Bounds<Points>| {
+                    measured.set((b.size.width.0, b.size.height.0));
+                    let measure = viewport.measure();
+                    spawn(async move {
+                        if let Some(layout) = measure.await {
+                            pane.get().origin.set(layout.page);
+                        }
+                    });
                 })
                 .on_scroll(move |e: &ScrollEvent| {
+                    let pane = pane.get();
                     if (pane.horizontal_offset.replace(e.offset.x.0) - e.offset.x.0).abs() > 0.5 {
                         pane.clear_selection();
                     }

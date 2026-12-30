@@ -12,7 +12,7 @@ use hayro::hayro_interpret::{
     InterpreterCache, InterpreterSettings, SoftMask, TransformExt, interpret_page,
 };
 use hayro::hayro_syntax::object::Dict;
-use kurbo::{BezPath, Point, Rect, Shape};
+use kurbo::{BezPath, Rect, Shape};
 
 use super::Document;
 
@@ -52,7 +52,7 @@ pub(crate) struct PagePoint {
     pub point: NormPoint,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(crate) struct DocumentSelection {
     pub anchor: PagePoint,
     pub head: PagePoint,
@@ -176,25 +176,7 @@ impl Collector {
             (" ".to_string(), Rect::new(p.x, p.y, p.x + 1.0, p.y + 1.0))
         } else {
             let bbox = match glyph {
-                Glyph::Outline(o) => {
-                    // Transform the glyph-space bbox corners by `m`, take their extent.
-                    let gb = o.outline().bounding_box();
-                    let corners = [
-                        m * Point::new(gb.x0, gb.y0),
-                        m * Point::new(gb.x1, gb.y0),
-                        m * Point::new(gb.x1, gb.y1),
-                        m * Point::new(gb.x0, gb.y1),
-                    ];
-                    let mut min = corners[0];
-                    let mut max = corners[0];
-                    for c in &corners[1..] {
-                        min.x = min.x.min(c.x);
-                        min.y = min.y.min(c.y);
-                        max.x = max.x.max(c.x);
-                        max.y = max.y.max(c.y);
-                    }
-                    Rect::new(min.x, min.y, max.x, max.y)
-                }
+                Glyph::Outline(o) => m.transform_rect_bbox(o.outline().bounding_box()),
                 // Type3 glyphs (rare: procedural/bitmap) — point box at the pen origin.
                 Glyph::Type3(_) => {
                     let p = m.translation();
@@ -286,21 +268,8 @@ impl PageText {
             let mut letters = String::new();
             let mut owner = Vec::new();
             for (ri, run) in runs.iter().enumerate() {
-                for ch in run.text.chars() {
-                    if ch.is_whitespace() {
-                        continue;
-                    }
-                    for lc in ch.to_lowercase() {
-                        let before = letters.len();
-                        letters.push(lc);
-                        // One owner entry per *byte*, so byte indices from `find` /
-                        // slicing line up with `owner` even for multi-byte (non-ASCII)
-                        // chars — otherwise a byte index can land mid-char and panic.
-                        for _ in before..letters.len() {
-                            owner.push(ri);
-                        }
-                    }
-                }
+                letters.push_str(&Self::search_key(&run.text));
+                owner.resize(letters.len(), ri);
             }
             (letters, owner)
         };
@@ -351,13 +320,11 @@ impl PageText {
                     let line_h = run.rect.h.max(p.rect.h).max(0.001);
                     let new_line = (run.rect.center_y() - p.rect.center_y()).abs() > line_h * 0.6;
                     let gap = run.space_before || run.rect.x - p.rect.right() > line_h * 0.6;
-                    if newlines {
-                        if new_line {
-                            out.push('\n');
-                        } else if gap && !out.ends_with(|c: char| c.is_whitespace()) {
-                            out.push(' ');
-                        }
-                    } else if new_line || gap {
+                    if newlines && new_line {
+                        out.push('\n');
+                    } else if (new_line || gap)
+                        && (!newlines || !out.ends_with(char::is_whitespace))
+                    {
                         out.push(' ');
                     }
                 }
@@ -377,30 +344,21 @@ impl PageText {
         if key.is_empty() {
             return Vec::new();
         }
-        // Find the nth occurrence's byte range in `letters`.
-        let mut from = 0;
-        let mut hit = None;
-        for _ in 0..=occurrence {
-            match self.letters[from..].find(&key) {
-                Some(rel) => {
-                    let start = from + rel;
-                    hit = Some(start);
-                    from = start + 1;
-                }
-                None => {
-                    hit = None;
-                    break;
-                }
-            }
-        }
-        let Some(start) = hit else {
-            return Vec::new();
-        };
-        let end = start + key.len();
-        // Map the matched byte range to the set of runs it covers (in order).
-        let mut run_ids: Vec<usize> = self.owner[start..end].to_vec();
-        run_ids.dedup();
-        self.group_lines(run_ids)
+        let hit = self
+            .letters
+            .char_indices()
+            .map(|(i, _)| i)
+            .filter(|&i| self.letters[i..].starts_with(&key))
+            .nth(occurrence);
+        hit.map(|start| self.match_rects(start, key.len()))
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    fn match_rects(&self, start: usize, len: usize) -> Vec<NormRect> {
+        let mut ids = self.owner[start..start + len].to_vec();
+        ids.dedup();
+        self.group_lines(ids)
     }
 
     /// Every (non-overlapping) case- and whitespace-insensitive match of `needle` on
@@ -412,17 +370,10 @@ impl PageText {
         if key.is_empty() {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        let mut from = 0;
-        while let Some(rel) = self.letters[from..].find(&key) {
-            let start = from + rel;
-            let end = start + key.len();
-            let mut run_ids: Vec<usize> = self.owner[start..end].to_vec();
-            run_ids.dedup();
-            out.push(self.group_lines(run_ids));
-            from = end; // non-overlapping
-        }
-        out
+        self.letters
+            .match_indices(&key)
+            .map(|(start, _)| self.match_rects(start, key.len()))
+            .collect()
     }
 
     /// Merge a set of run indices into one rect per text line (runs sharing a
@@ -461,15 +412,19 @@ impl PageText {
 
     /// The index of the run nearest a normalized point (0 distance if inside it).
     fn nearest_run(&self, p: NormPoint) -> Option<usize> {
-        self.runs
-            .iter()
-            .enumerate()
-            .min_by(|(_, a), (_, b)| {
-                dist2(p, a.rect)
-                    .partial_cmp(&dist2(p, b.rect))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
-            .map(|(i, _)| i)
+        let mut best = None;
+        let mut distance = f32::INFINITY;
+        for (i, run) in self.runs.iter().enumerate() {
+            let d = dist2(p, run.rect);
+            if best.is_none() || d < distance {
+                best = Some(i);
+                distance = d;
+                if d == 0. {
+                    break;
+                }
+            }
+        }
+        best
     }
 
     /// The text of runs `lo..=hi` joined into one line (gaps and line breaks become

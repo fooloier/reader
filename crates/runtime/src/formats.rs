@@ -3,20 +3,23 @@ use reader_core::{Format, Metadata};
 use std::{path::Path, sync::Arc};
 
 pub fn inspect(path: &Path, format: Format, fallback: &str) -> Result<(Metadata, Option<Vec<u8>>)> {
-    let fallback = fallback.to_owned();
-    match format {
+    inspect_book(path, format, fallback, false)
+}
+
+pub(crate) fn inspect_book(
+    path: &Path,
+    format: Format,
+    fallback: &str,
+    validate: bool,
+) -> Result<(Metadata, Option<Vec<u8>>)> {
+    let (title, authors, year, cover) = match format {
         Format::Pdf => {
             let bytes = Arc::new(std::fs::read(path)?);
             let pdf = hayro::hayro_syntax::Pdf::new(bytes)
                 .map_err(|e| anyhow::anyhow!("无法读取 PDF：{e:?}"))?;
             ensure!(!pdf.pages().is_empty(), "PDF 没有页面");
             let m = pdf.metadata();
-            let title = m
-                .title
-                .as_deref()
-                .map(decode_pdf_string)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(fallback);
+            let title = m.title.as_deref().map(decode_pdf_string);
             let authors = m
                 .author
                 .as_deref()
@@ -26,36 +29,8 @@ pub fn inspect(path: &Path, format: Format, fallback: &str) -> Result<(Metadata,
                 .collect();
             let first = &pdf.pages()[0];
             let scale = (240. / first.render_dimensions().0.max(1.)).min(1.);
-            let cover = hayro::render_pdf(
-                &pdf,
-                scale,
-                Default::default(),
-                &hayro::RenderSettings::default(),
-                Some(0..=0),
-            )
-            .and_then(|mut v| v.pop())
-            .and_then(|p| {
-                let mut bytes = p.data_as_u8_slice().to_vec();
-                for pixel in bytes.as_chunks_mut::<4>().0 {
-                    let alpha = 255 - pixel[3];
-                    for c in &mut pixel[..3] {
-                        *c = c.saturating_add(alpha);
-                    }
-                    pixel[3] = 255;
-                }
-                let img = image::RgbaImage::from_raw(p.width().into(), p.height().into(), bytes)?;
-                let mut out = std::io::Cursor::new(Vec::new());
-                img.write_to(&mut out, image::ImageFormat::Png).ok()?;
-                Some(out.into_inner())
-            });
-            Ok((
-                Metadata {
-                    title,
-                    authors,
-                    year: None,
-                },
-                cover,
-            ))
+            let cover = render_pdf_page(first, scale).and_then(|img| png(img.into()));
+            (title, authors, None, cover)
         }
         Format::Epub => {
             let epub = rbook::Epub::open(path).context("无法读取 EPUB")?;
@@ -66,11 +41,7 @@ pub fn inspect(path: &Path, format: Format, fallback: &str) -> Result<(Metadata,
             {
                 bail!("暂不支持固定版式 EPUB");
             }
-            let title = m
-                .title()
-                .map(|v| v.value().to_owned())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(fallback);
+            let title = m.title().map(|v| v.value().to_owned());
             let authors = m.creators().map(|v| v.value().to_owned()).collect();
             let year = m
                 .published_entry()
@@ -80,22 +51,57 @@ pub fn inspect(path: &Path, format: Format, fallback: &str) -> Result<(Metadata,
                 .manifest()
                 .cover_image()
                 .and_then(|entry| entry.read_bytes().ok())
-                .and_then(|bytes| {
-                    let img = image::load_from_memory(&bytes).ok()?.thumbnail(240, 360);
-                    let mut out = std::io::Cursor::new(Vec::new());
-                    img.write_to(&mut out, image::ImageFormat::Png).ok()?;
-                    Some(out.into_inner())
-                });
-            Ok((
-                Metadata {
-                    title,
-                    authors,
-                    year,
-                },
-                cover,
-            ))
+                .and_then(|bytes| png(image::load_from_memory(&bytes).ok()?.thumbnail(240, 360)));
+            if validate {
+                crate::epub::EpubBook::from_epub(&epub)?;
+            }
+            (title, authors, year, cover)
+        }
+    };
+    let title = title
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_owned());
+    let metadata = Metadata {
+        title,
+        authors,
+        year,
+    };
+    Ok((metadata, cover))
+}
+
+fn png(image: image::DynamicImage) -> Option<Vec<u8>> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(out.into_inner())
+}
+
+pub fn render_pdf_page(
+    page: &hayro::hayro_syntax::page::Page<'_>,
+    scale: f32,
+) -> Option<image::RgbaImage> {
+    let pix = hayro::render(
+        page,
+        &hayro::RenderCache::new(),
+        &Default::default(),
+        &Default::default(),
+        &hayro::PixmapSettings {
+            x_scale: scale,
+            y_scale: scale,
+            bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+        },
+    );
+    let (w, h) = (pix.width().into(), pix.height().into());
+    let mut pixels = pix.take_rgba8(hayro::vello_cpu::peniko::ImageAlphaType::AlphaPremultiplied);
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        let white = 255 - pixel[3];
+        if white != 0 {
+            for c in &mut pixel[..3] {
+                *c = c.saturating_add(white);
+            }
+            pixel[3] = 255;
         }
     }
+    image::RgbaImage::from_raw(w, h, pixels)
 }
 
 pub fn decode_pdf_string(bytes: &[u8]) -> String {

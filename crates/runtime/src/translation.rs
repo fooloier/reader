@@ -1,6 +1,6 @@
 use crossbeam_channel::{Receiver, Sender, bounded, select};
 use futures::channel::oneshot;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
@@ -19,6 +19,7 @@ const PRIMARY_TIMEOUT: Duration = Duration::from_secs(4);
 const MODEL: &str = "Index-Translate-35B-A3B";
 const FALLBACK: &str = "Index-Translate-9B";
 const FALLBACK_WINDOW: Duration = Duration::from_secs(60);
+const BUSY: &str = "翻译任务繁忙，请稍后重试。";
 const MAX_SOURCE_BYTES: usize = 16 * 1024;
 const MAX_RESULT_BYTES: usize = 128 * 1024;
 const DISK_LIMIT: usize = 50 * 1024 * 1024;
@@ -56,18 +57,15 @@ pub struct TranslationService {
 }
 
 enum Command {
-    Translate {
-        source: Arc<str>,
-        query: Query,
-        model: &'static str,
-        deadline: Instant,
-        epoch: u64,
-        reply: Waiter,
-    },
+    Translate(Request, Waiter),
     Clear(oneshot::Sender<Result<(), String>>),
+    Finished(Finished),
 }
 struct Job {
     key: String,
+    request: Request,
+}
+struct Request {
     source: Arc<str>,
     query: Query,
     model: &'static str,
@@ -87,8 +85,7 @@ struct MemoryEntry {
     used: i64,
 }
 struct Cache {
-    db: Option<Connection>,
-    disk_error: Option<String>,
+    db: Result<Connection, String>,
     memory: HashMap<String, MemoryEntry>,
     clock: i64,
     disk_limit: usize,
@@ -124,7 +121,7 @@ impl TranslationService {
                 .spawn(move || {
                     let agent = ureq::Agent::new_with_defaults();
                     for job in work {
-                        let result = request(&agent, &endpoint, &job);
+                        let result = request(&agent, &endpoint, &job.request);
                         if done.send(Finished { job, result }).is_err() {
                             break;
                         }
@@ -197,25 +194,23 @@ impl TranslationService {
         deadline: Instant,
     ) -> oneshot::Receiver<Reply> {
         let (reply, receive) = oneshot::channel();
-        let error = if source.is_empty() {
-            Some("请先选择文字。")
+        if source.is_empty() {
+            let _ = reply.send(Err("请先选择文字。".into()));
         } else if source.len() > MAX_SOURCE_BYTES {
-            Some("选中文字过长，请缩小选区后重试（最多 16 KiB）。")
+            let _ = reply.send(Err("选中文字过长，请缩小选区后重试（最多 16 KiB）。".into()));
         } else {
-            None
-        };
-        if let Some(error) = error {
-            let _ = reply.send(Err(error.into()));
-        } else if let Err(error) = self.commands.try_send(Command::Translate {
-            source,
-            query,
-            model,
-            deadline,
-            epoch,
-            reply,
-        }) && let Command::Translate { reply, .. } = error.into_inner()
-        {
-            let _ = reply.send(Err("翻译任务繁忙，请稍后重试。".into()));
+            let request = Request {
+                source,
+                query,
+                model,
+                deadline,
+                epoch,
+            };
+            if let Err(error) = self.commands.try_send(Command::Translate(request, reply))
+                && let Command::Translate(_, reply) = error.into_inner()
+            {
+                let _ = reply.send(Err(BUSY.into()));
+            }
         }
         receive
     }
@@ -250,11 +245,6 @@ fn cache_key(endpoint: &str, model: &str, query: Query, source: &str) -> String 
     )
 }
 
-enum Incoming {
-    Command(Command),
-    Finished(Finished),
-}
-
 fn coordinate(
     requests: Receiver<Command>,
     jobs: Sender<Job>,
@@ -268,47 +258,40 @@ fn coordinate(
     let mut inflight: HashMap<(String, u64), InFlight> = HashMap::new();
     loop {
         let incoming = select! {
-            recv(requests) -> command => match command { Ok(command) => Incoming::Command(command), Err(_) => break },
-            recv(completions) -> finished => match finished { Ok(finished) => Incoming::Finished(finished), Err(_) => break },
+            recv(requests) -> command => command,
+            recv(completions) -> done => done.map(Command::Finished),
         };
-        match incoming {
-            Incoming::Command(Command::Clear(reply)) => {
+        let Ok(command) = incoming else { break };
+        match command {
+            Command::Clear(reply) => {
                 current_epoch = epoch.load(Ordering::SeqCst);
                 let _ = reply.send(cache.clear());
             }
-            Incoming::Command(Command::Translate {
-                source,
-                query,
-                model,
-                deadline,
-                epoch: requested_epoch,
-                reply,
-            }) => {
+            Command::Translate(request, reply) => {
+                let model = request.model;
+                let deadline = request.deadline;
                 let latest = epoch.load(Ordering::SeqCst);
                 if latest != current_epoch {
                     let _ = cache.clear();
                     current_epoch = latest;
                 }
-                if requested_epoch != latest {
+                if request.epoch != latest {
                     let _ = reply.send(Err("翻译缓存已清除，请重试。".into()));
                     continue;
                 }
-                let key = cache_key(&endpoint, model, query, &source);
-                if let Some(text) = cache.get(&key) {
-                    let _ = reply.send(Ok(TranslationResult {
-                        text,
-                        fallback: model == FALLBACK,
-                    }));
-                    continue;
-                }
-                if query != Query::Text
-                    && model == MODEL
-                    && let Some(text) = cache.get(&cache_key(&endpoint, FALLBACK, query, &source))
-                {
-                    let _ = reply.send(Ok(TranslationResult {
-                        text,
-                        fallback: true,
-                    }));
+                let key_for = |model| cache_key(&endpoint, model, request.query, &request.source);
+                let key = key_for(model);
+                let cached = cache
+                    .get(&key)
+                    .map(|text| (text, model == FALLBACK))
+                    .or_else(|| {
+                        if model != MODEL || request.query == Query::Text {
+                            return None;
+                        }
+                        cache.get(&key_for(FALLBACK)).map(|text| (text, true))
+                    });
+                if let Some((text, fallback)) = cached {
+                    let _ = reply.send(Ok(TranslationResult { text, fallback }));
                     continue;
                 }
                 if model == MODEL && fallback_until.is_some_and(|until| Instant::now() < until) {
@@ -322,7 +305,7 @@ fn coordinate(
                     if active.waiters.len() < 64 {
                         active.waiters.push(reply);
                     } else {
-                        let _ = reply.send(Err("翻译任务繁忙，请稍后重试。".into()));
+                        let _ = reply.send(Err(BUSY.into()));
                     }
                     continue;
                 }
@@ -331,43 +314,29 @@ fn coordinate(
                         let _ = waiter.send(Err(Failure::Unavailable("请求超时".into())));
                     }
                 }
-                if inflight.len() >= 32 {
-                    let _ = reply.send(Err("翻译任务繁忙，请稍后重试。".into()));
+                if inflight.len() >= 32 || jobs.try_send(Job { key, request }).is_err() {
+                    let _ = reply.send(Err(BUSY.into()));
                     continue;
                 }
-                let job = Job {
-                    key,
-                    source,
-                    query,
-                    model,
-                    deadline,
-                    epoch: latest,
-                };
-                match jobs.try_send(job) {
-                    Ok(()) => {
-                        inflight.insert(
-                            id,
-                            InFlight {
-                                deadline,
-                                waiters: vec![reply],
-                            },
-                        );
-                    }
-                    Err(_) => {
-                        let _ = reply.send(Err("翻译任务繁忙，请稍后重试。".into()));
-                    }
-                }
+                inflight.insert(
+                    id,
+                    InFlight {
+                        deadline,
+                        waiters: vec![reply],
+                    },
+                );
             }
-            Incoming::Finished(Finished { job, result }) => {
-                let id = (job.key, job.epoch);
+            Command::Finished(Finished { job, result }) => {
+                let id = (job.key, job.request.epoch);
+                let request = job.request;
                 if inflight
                     .get(&id)
-                    .is_none_or(|active| active.deadline != job.deadline)
+                    .is_none_or(|active| active.deadline != request.deadline)
                 {
                     continue;
                 }
-                if job.epoch == epoch.load(Ordering::SeqCst) {
-                    match (job.model, &result) {
+                if request.epoch == epoch.load(Ordering::SeqCst) {
+                    match (request.model, &result) {
                         (MODEL, Err(Failure::Unavailable(_))) => {
                             fallback_until = Some(Instant::now() + FALLBACK_WINDOW)
                         }
@@ -386,7 +355,7 @@ fn coordinate(
     }
 }
 
-fn request(agent: &ureq::Agent, endpoint: &str, job: &Job) -> Reply {
+fn request(agent: &ureq::Agent, endpoint: &str, job: &Request) -> Reply {
     let Some(remaining) = job.deadline.checked_duration_since(Instant::now()) else {
         return Err("翻译排队超时，请重试。".into());
     };
@@ -460,23 +429,17 @@ impl Cache {
                 CREATE TABLE IF NOT EXISTS translations (key TEXT PRIMARY KEY, text TEXT NOT NULL, used INTEGER NOT NULL);")?;
             Ok(db)
         })();
-        let (db, disk_error) = match db {
-            Ok(db) => (Some(db), None),
-            Err(error) => (None, Some(format!("无法访问翻译缓存：{error}"))),
-        };
+        let db = db.map_err(|e| format!("无法访问翻译缓存：{e}"));
         let clock = db
             .as_ref()
+            .ok()
             .and_then(|db| {
-                db.query_row("SELECT max(used) FROM translations", [], |r| {
-                    r.get::<_, Option<i64>>(0)
-                })
-                .ok()
-                .flatten()
+                db.query_row("SELECT max(used) FROM translations", [], |r| r.get(0))
+                    .ok()
             })
             .unwrap_or(0);
         Self {
             db,
-            disk_error,
             memory: HashMap::new(),
             clock,
             disk_limit,
@@ -488,7 +451,7 @@ impl Cache {
         if let Some(entry) = self.memory.get_mut(key) {
             entry.used = self.clock;
             let text = entry.text.clone();
-            if let Some(db) = &self.db {
+            if let Ok(db) = &self.db {
                 let _ = db.execute(
                     "UPDATE translations SET used=? WHERE key=?",
                     params![self.clock, key],
@@ -498,12 +461,12 @@ impl Cache {
         }
         let text: String = self
             .db
-            .as_ref()?
+            .as_ref()
+            .ok()?
             .query_row("SELECT text FROM translations WHERE key=?", [key], |r| {
                 r.get(0)
             })
-            .optional()
-            .ok()??;
+            .ok()?;
         let text: Arc<str> = Arc::from(text);
         self.put(key, text.clone());
         Some(text)
@@ -534,7 +497,7 @@ impl Cache {
             };
             self.memory.remove(&key);
         }
-        if let Some(db) = &self.db {
+        if let Ok(db) = &self.db {
             let _ = db.execute(
                 "INSERT OR REPLACE INTO translations VALUES (?, ?, ?)",
                 params![key, text.as_ref(), self.clock],
@@ -558,14 +521,11 @@ impl Cache {
     }
     fn clear(&mut self) -> Result<(), String> {
         self.memory.clear();
-        if let Some(error) = &self.disk_error {
-            return Err(error.clone());
-        }
-        if let Some(db) = &self.db {
-            db.execute_batch("DELETE FROM translations; VACUUM;")
-                .map_err(|e| format!("无法清除翻译缓存：{e}"))?;
-        }
-        Ok(())
+        self.db
+            .as_ref()
+            .map_err(Clone::clone)?
+            .execute_batch("DELETE FROM translations; VACUUM;")
+            .map_err(|e| format!("无法清除翻译缓存：{e}"))
     }
 }
 

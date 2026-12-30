@@ -4,7 +4,7 @@ mod scroll;
 mod translation;
 
 use crate::{
-    app::State,
+    app::{Panel, State},
     ui::{self, Glyph},
 };
 use anyhow::Result;
@@ -20,43 +20,37 @@ use std::{
 };
 use translation::Translation;
 
+#[derive(Clone)]
 pub enum Document {
-    Pdf(pdf::Pdf),
-    Epub(EpubBook),
+    Pdf(Arc<pdf::Pdf>),
+    Epub(Arc<EpubBook>),
 }
 
 impl Document {
     pub fn open(format: Format, path: &Path) -> Result<Self> {
         Ok(match format {
-            Format::Pdf => Self::Pdf(pdf::Pdf::open(path)?),
-            Format::Epub => Self::Epub(EpubBook::open(path)?),
+            Format::Pdf => Self::Pdf(Arc::new(pdf::Pdf::open(path)?)),
+            Format::Epub => Self::Epub(Arc::new(EpubBook::open(path)?)),
         })
     }
 
-    fn entries(&self) -> Vec<Bookmark> {
+    fn entries(&self) -> (Vec<(String, usize)>, Vec<Position>) {
         match self {
             Self::Pdf(pdf) => pdf
                 .outline
                 .iter()
-                .filter_map(|item| {
-                    Some(Bookmark {
-                        title: item.title.clone(),
-                        depth: item.level,
-                        position: (item.page?, 0),
-                    })
-                })
-                .collect(),
+                .filter_map(|item| Some(((item.title.clone(), item.level), (item.page?, 0))))
+                .unzip(),
             Self::Epub(epub) => epub
                 .toc
                 .iter()
                 .filter_map(|item| {
-                    Some(Bookmark {
-                        title: item.title.clone(),
-                        depth: item.depth,
-                        position: epub.destination(&item.href)?,
-                    })
+                    Some((
+                        (item.title.clone(), item.depth),
+                        epub.destination(&item.href)?,
+                    ))
                 })
-                .collect(),
+                .unzip(),
         }
     }
 
@@ -68,22 +62,17 @@ impl Document {
     }
 }
 
-struct Bookmark {
-    title: String,
-    depth: usize,
-    position: (usize, usize),
-}
+type Position = (usize, usize);
 
 pub struct Reading {
-    document: Result<Arc<Document>, String>,
+    document: Result<Document, String>,
     app: Weak<State>,
     id: BookId,
-    position: Signal<(usize, usize)>,
+    position: Signal<Position>,
     pub(crate) navigation: Signal<(u64, usize, usize)>,
     pub(crate) zoom: Signal<f32>,
     pub(crate) pdf_mode: Signal<PdfSettings>,
-    pdf_fraction: Cell<f32>,
-    epub_fraction: Cell<f32>,
+    fraction: Cell<f32>,
     pub(crate) epub_style: Signal<EpubSettings>,
     pub(crate) translation: Translation,
 }
@@ -95,12 +84,10 @@ impl PartialEq for Reading {
 }
 
 impl Reading {
-    pub fn new(app: &Rc<State>, book: Book, document: Result<Arc<Document>>) -> Rc<Self> {
+    pub fn new(app: &Rc<State>, book: Book, document: Result<Document>) -> Rc<Self> {
         let (mut pdf_mode, mut epub_style) =
             app.settings.with_untracked(|s| (s.pdf, s.epub.clone()));
-        let mut pdf_fraction = 0.;
-        let mut epub_fraction = 0.;
-        let position = match (app.location(&book), document.as_deref()) {
+        let (position, fraction) = match (app.location(&book), &document) {
             (
                 Some(Location::Pdf {
                     page,
@@ -110,8 +97,7 @@ impl Reading {
                 Ok(Document::Pdf(pdf)),
             ) => {
                 pdf_mode = view.unwrap_or(pdf_mode);
-                pdf_fraction = fraction;
-                (page.min(pdf.sizes.len() - 1), 0)
+                ((page.min(pdf.sizes.len() - 1), 0), fraction)
             }
             (
                 Some(Location::Epub {
@@ -123,12 +109,13 @@ impl Reading {
                 Ok(Document::Epub(epub)),
             ) => {
                 epub_style = view.unwrap_or(epub_style);
-                epub_fraction = fraction.unwrap_or_default();
-                epub.destination(&format!("{href}#{}", encode_component(&anchor)))
+                let position = epub
+                    .destination(&format!("{href}#{}", encode_component(&anchor)))
                     .or_else(|| epub.destination(&href))
-                    .unwrap_or((0, 0))
+                    .unwrap_or_default();
+                (position, fraction.unwrap_or_default())
             }
-            _ => (0, 0),
+            _ => ((0, 0), 0.),
         };
         Rc::new(Self {
             document: document.map_err(|e| e.to_string()),
@@ -138,15 +125,14 @@ impl Reading {
             navigation: signal((0, position.0, position.1)),
             zoom: signal(1.),
             pdf_mode: signal(pdf_mode),
-            pdf_fraction: Cell::new(pdf_fraction),
-            epub_fraction: Cell::new(epub_fraction),
+            fraction: Cell::new(fraction),
             epub_style: signal(epub_style),
             translation: Translation::new(app.translations.clone()),
         })
     }
 
     pub(crate) fn format(&self) -> Option<Format> {
-        self.document.as_deref().ok().map(|doc| match doc {
+        self.document.as_ref().ok().map(|doc| match doc {
             Document::Pdf(_) => Format::Pdf,
             Document::Epub(_) => Format::Epub,
         })
@@ -163,14 +149,9 @@ impl Reading {
 
     pub fn view(self: &Rc<Self>) -> impl IntoElement {
         let pane = match &self.document {
-            Ok(doc) => match doc.as_ref() {
-                Document::Pdf(_) => pdf::pane(self.clone(), doc.clone()).into_element(),
-                Document::Epub(_) => epub::pane(self.clone(), doc.clone()).into_element(),
-            },
-            Err(error) => view()
-                .flex_1()
-                .items_center()
-                .justify_center()
+            Ok(Document::Pdf(pdf)) => pdf::pane(self.clone(), pdf.clone()).into_element(),
+            Ok(Document::Epub(epub)) => epub::pane(self.clone(), epub.clone()).into_element(),
+            Err(error) => ui::centered()
                 .p(space::S5)
                 .child(
                     ely_nsh_base::callout()
@@ -181,10 +162,8 @@ impl Reading {
                 .into_element(),
         };
         let area = element_ref();
-        view()
+        ui::fill()
             .test_id("reading-area")
-            .flex_1()
-            .min_h(px(0.))
             .element_ref(&area)
             .on_layout({
                 let translation = self.translation.clone();
@@ -196,20 +175,9 @@ impl Reading {
 
     fn jump(&self, page: usize, block: usize) {
         self.translation.invalidate();
-        if let Ok(doc) = &self.document {
-            match doc.as_ref() {
-                Document::Pdf(_) => self.record_pdf(page, 0.),
-                Document::Epub(epub) => {
-                    self.epub_fraction.set(0.);
-                    self.record_epub(epub, page, block);
-                }
-            }
-        }
-        self.navigation.update(|(epoch, current, offset)| {
-            *epoch += 1;
-            *current = page;
-            *offset = block;
-        });
+        self.record(page, block, 0.);
+        self.navigation
+            .update(|target| *target = (target.0 + 1, page, block));
     }
 
     pub fn step(&self, forward: bool) {
@@ -227,46 +195,35 @@ impl Reading {
         }
     }
 
-    pub fn copy(&self) {
-        self.translation.copy_source();
-    }
-    pub fn translate(&self) {
-        self.translation.translate();
-    }
-    pub fn dismiss_translation(&self) {
-        self.translation.dismiss();
-    }
-
-    fn record_epub(&self, book: &EpubBook, page: usize, block: usize) {
-        let chapter = &book.chapters[page];
-        self.record(
-            page,
-            block,
-            Location::Epub {
-                href: chapter.href.clone(),
-                anchor: chapter.anchors[block].clone(),
-                fraction: (self.epub_fraction.get() > 0.).then(|| self.epub_fraction.get()),
-                view: Some(self.epub_style.get_untracked()),
-            },
-        );
-    }
-
-    fn record_pdf(&self, page: usize, fraction: f32) {
-        self.pdf_fraction.set(fraction);
-        self.record(
-            page,
-            0,
-            Location::Pdf {
+    fn record(&self, page: usize, block: usize, fraction: f32) {
+        let Ok(doc) = &self.document else { return };
+        self.position.set((page, block));
+        self.fraction.set(fraction);
+        let Some(app) = self.app.upgrade() else {
+            return;
+        };
+        let location = match doc {
+            Document::Pdf(_) => Location::Pdf {
                 page,
                 fraction,
                 view: Some(self.pdf_mode.get_untracked()),
             },
-        );
+            Document::Epub(epub) => {
+                let chapter = &epub.chapters[page];
+                Location::Epub {
+                    href: chapter.href.clone(),
+                    anchor: chapter.anchors[block].clone(),
+                    fraction: (fraction > 0.).then_some(fraction),
+                    view: Some(self.epub_style.get_untracked()),
+                }
+            }
+        };
+        app.record(self.id, location);
     }
 
     pub(crate) fn set_pdf_mode(&self, mode: PdfSettings) {
         self.pdf_mode.set(mode);
-        self.record_pdf(self.position.get_untracked().0, self.pdf_fraction.get());
+        self.record(self.position.get_untracked().0, 0, self.fraction.get());
     }
 
     fn adjust_pdf_zoom(&self, percentage_points: i32) {
@@ -280,128 +237,80 @@ impl Reading {
         }
     }
 
-    fn record(&self, page: usize, block: usize, location: Location) {
-        self.position.set((page, block));
-        if let Some(app) = self.app.upgrade() {
-            app.record(self.id, location);
-        }
-    }
-
     pub fn toolbar(self: &Rc<Self>) -> impl IntoElement {
         let count = self.document.as_ref().map_or(0, |doc| doc.count());
         let position = self.position;
         let mode = self.pdf_mode;
         let zoom = self.zoom;
+        let reader = stored(self.clone());
+        let step = |id, label, glyph: IconGlyph, forward| {
+            ui::tool_button(id, label, glyph, move || reader.get().step(forward))
+        };
+        let prev = step("previous", "上一页或上一章", IconGlyph::Previous, false);
+        let next = step("next", "下一页或下一章", IconGlyph::Next, true);
         ui::toolbar_group()
-            .child(
-                ui::tool_button(
-                    "previous",
-                    "上一页或上一章",
-                    || Glyph::Ely(IconGlyph::Previous),
-                    {
-                        let reader = self.clone();
-                        move || reader.step(false)
-                    },
-                )
-                .disabled(move || position.get().0 == 0),
-            )
-            .child(
-                ui::tool_button(
-                    "next",
-                    "下一页或下一章",
-                    || Glyph::Ely(IconGlyph::Next),
-                    {
-                        let reader = self.clone();
-                        move || reader.step(true)
-                    },
-                )
-                .disabled(move || position.get().0 + 1 >= count),
-            )
+            .child(prev.disabled(move || position.get().0 == 0))
+            .child(next.disabled(move || position.get().0 + 1 >= count))
             .when(count > 0, |row| {
                 row.child(ui::readout_pill("reading-progress", move || {
-                    SharedString::from(format!("{} / {count}", position.get().0 + 1))
+                    reader.get().progress_text()
                 }))
             })
             .when(self.format() == Some(Format::Pdf), |row| {
+                let zoom_button = |id, label, icon: IconGlyph, delta| {
+                    ui::tool_button(id, label, icon, move || reader.get().adjust_pdf_zoom(delta))
+                };
+                let fit = |id, label, glyph: Glyph, target| {
+                    ui::tool_button(id, label, glyph, move || reader.get().set_pdf_mode(target))
+                        .selected(move || mode.get() == target)
+                };
+                let percent =
+                    move || SharedString::from(format!("{}%", ui::zoom_percent(zoom.get())));
+                let minus = zoom_button("zoom-out", "缩小 PDF", IconGlyph::Minus, -25);
+                let plus = zoom_button("zoom-in", "放大 PDF", IconGlyph::Plus, 25);
+                let width = fit(
+                    "toolbar-fit-width",
+                    "适合宽度",
+                    Glyph::FIT_WIDTH,
+                    PdfSettings::FitWidth,
+                );
+                let page = fit(
+                    "toolbar-fit-page",
+                    "适合整页",
+                    IconGlyph::Maximize.into(),
+                    PdfSettings::FitPage,
+                );
                 row.child(ui::toolbar_divider())
-                    .child(
-                        ui::tool_button(
-                            "zoom-out",
-                            "缩小 PDF",
-                            || Glyph::Ely(IconGlyph::Minus),
-                            {
-                                let reader = self.clone();
-                                move || reader.adjust_pdf_zoom(-25)
-                            },
-                        )
-                        .disabled(move || zoom.get() <= 0.25),
-                    )
-                    .child(ui::readout_pill("pdf-zoom", move || {
-                        SharedString::from(format!("{}%", ui::zoom_percent(zoom.get())))
-                    }))
-                    .child(
-                        ui::tool_button("zoom-in", "放大 PDF", || Glyph::Ely(IconGlyph::Plus), {
-                            let reader = self.clone();
-                            move || reader.adjust_pdf_zoom(25)
-                        })
-                        .disabled(move || zoom.get() >= 4.),
-                    )
-                    .child(
-                        ui::tool_button("toolbar-fit-width", "适合宽度", || Glyph::FitWidth, {
-                            let reader = self.clone();
-                            move || reader.set_pdf_mode(PdfSettings::FitWidth)
-                        })
-                        .selected(move || mode.get() == PdfSettings::FitWidth),
-                    )
-                    .child(
-                        ui::tool_button(
-                            "toolbar-fit-page",
-                            "适合整页",
-                            || Glyph::Ely(IconGlyph::Maximize),
-                            {
-                                let reader = self.clone();
-                                move || reader.set_pdf_mode(PdfSettings::FitPage)
-                            },
-                        )
-                        .selected(move || mode.get() == PdfSettings::FitPage),
-                    )
+                    .child(minus.disabled(move || zoom.get() <= 0.25))
+                    .child(ui::readout_pill("pdf-zoom", percent))
+                    .child(plus.disabled(move || zoom.get() >= 4.))
+                    .child(width)
+                    .child(page)
             })
     }
 
-    pub fn contents(self: &Rc<Self>, app: Rc<State>) -> impl IntoElement {
-        let entries = self
+    pub fn contents(self: &Rc<Self>, panel: Signal<Option<Panel>>) -> impl IntoElement {
+        let (entries, positions) = self
             .document
             .as_ref()
-            .map_or_else(|_| vec![], |doc| doc.entries());
-        let positions = Rc::new(
-            entries
-                .iter()
-                .map(|entry| entry.position)
-                .collect::<Vec<_>>(),
-        );
+            .map(Document::entries)
+            .unwrap_or_default();
+        let positions = stored(positions);
         let position = self.position;
-        let current = computed({
-            let positions = positions.clone();
-            move || active_bookmark(positions.iter().copied(), position.get())
+        let current = computed(move || {
+            positions.with(|p| active_bookmark(p.iter().copied(), position.get()))
         });
         let body = if entries.is_empty() {
-            view()
-                .flex_1()
-                .items_center()
-                .justify_center()
+            ui::centered()
                 .p(space::S3)
                 .child(ui::empty_message("暂无书签", "此书没有可跳转的书签"))
                 .into_element()
         } else {
             let reader = self.clone();
-            ui::bookmark_list(
-                entries.into_iter().map(|entry| (entry.title, entry.depth)),
-                current,
-                move |index| {
-                    let (page, block) = positions[index];
-                    reader.jump(page, block);
-                },
-            )
+            ui::bookmark_list(entries.into_iter(), current, move |index| {
+                let (page, block) = positions.with(|p| p[index]);
+                reader.jump(page, block);
+            })
             .into_element()
         };
         ui::side_panel(
@@ -409,7 +318,7 @@ impl Reading {
             "书签",
             "close-bookmarks",
             true,
-            move || app.panel.set(None),
+            move || panel.set(None),
             body,
         )
     }

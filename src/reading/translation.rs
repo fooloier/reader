@@ -2,15 +2,15 @@ pub(super) mod word;
 
 use crate::ui;
 use ely_nsh_base::{
-    CalloutVariant, IconGlyph, Size as ElySize, SpinnerVariant,
+    CalloutVariant, Size as ElySize, SpinnerVariant,
     tokens::{color, size, space, stroke},
 };
 use nsh_core::prelude::*;
 use reader_runtime::translation::{Query, TOTAL_TIMEOUT, TranslationResult, TranslationService};
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 use word::selected_word;
 
-#[derive(Clone, PartialEq)]
+#[derive(PartialEq)]
 struct Snapshot {
     text: String,
     body: Option<String>,
@@ -36,18 +36,18 @@ struct Pending {
 pub struct Translation {
     service: TranslationService,
     owner: Owner,
-    selection: Signal<(String, Option<String>)>,
-    snapshot: Signal<Option<Snapshot>>,
+    selection: Stored<Option<Rc<Snapshot>>>,
+    snapshot: Signal<Option<Rc<Snapshot>>>,
     main: Part,
     context: Part,
     size: Signal<Size<Points>>,
-    origin: Rc<Cell<Point<Points>>>,
+    origin: Stored<Point<Points>>,
 }
 
 #[derive(Clone)]
 struct Part {
     state: Signal<ResultState>,
-    pending: Rc<Cell<Option<Pending>>>,
+    pending: Stored<Option<Pending>>,
 }
 
 impl Translation {
@@ -55,21 +55,21 @@ impl Translation {
         Self {
             service,
             owner: Owner::current(),
-            selection: signal((String::new(), None)),
+            selection: stored(None),
             snapshot: signal(None),
             main: Part::new(),
             context: Part::new(),
             size: signal(Size::default()),
-            origin: Rc::new(Cell::new(Point::default())),
+            origin: stored(Point::default()),
         }
     }
 
     pub fn resize(&self, area: ElementRef, size: Size<Points>) {
-        let origin = self.origin.clone();
+        let origin = self.origin;
         let measure = area.measure();
         spawn(async move {
             if let Some(layout) = measure.await {
-                origin.set(layout.page);
+                origin.replace(layout.page);
             }
         });
         if self.size.get_untracked() != size {
@@ -79,13 +79,9 @@ impl Translation {
     }
 
     pub fn invalidate(&self) {
-        self.selection.set((String::new(), None));
+        self.selection.replace(None);
         self.snapshot.set(None);
         self.dismiss();
-    }
-
-    pub fn update(&self, text: String, context: Option<String>) {
-        self.selection.set((text, context));
     }
 
     pub fn release_selection(
@@ -96,43 +92,40 @@ impl Translation {
         context: Option<String>,
     ) {
         let origin = self.origin.get();
-        self.snapshot_at(
-            Point::new(point.x - origin.x, point.y - origin.y),
-            text,
-            body,
-            context,
-        );
+        let release = Some(Point::new(point.x - origin.x, point.y - origin.y));
+        self.select(text, body, context, release);
     }
 
-    fn snapshot_at(
+    pub fn select(
         &self,
-        point: Point<Points>,
         text: String,
         body: Option<String>,
         context: Option<String>,
+        release: Option<Point<Points>>,
     ) {
-        if !text.trim().is_empty() {
-            self.snapshot.set(Some(Snapshot {
-                text,
-                body,
-                context,
-                release: Some(point),
-            }));
+        let selection = Rc::new(Snapshot {
+            text,
+            body,
+            context,
+            release,
+        });
+        if release.is_some() && !selection.text.trim().is_empty() {
+            self.snapshot.set(Some(selection.clone()));
         }
+        self.selection.replace(Some(selection));
     }
 
-    pub fn release_local(&self, point: Point<Points>) {
-        let (text, context) = self.selection.get_untracked();
-        self.snapshot_at(point, text, None, context);
+    fn current(&self) -> Option<Rc<Snapshot>> {
+        self.snapshot
+            .get_untracked()
+            .or_else(|| self.selection.get())
     }
 
     pub fn copy_source(&self) {
-        let text = self
-            .snapshot
-            .get_untracked()
-            .map_or_else(|| self.selection.get_untracked().0, |s| s.text);
-        if !text.is_empty() {
-            let _answer = set_clipboard_text(text);
+        if let Some(s) = self.current()
+            && !s.text.is_empty()
+        {
+            let _answer = set_clipboard_text(s.text.clone());
         }
     }
 
@@ -145,22 +138,10 @@ impl Translation {
         if self.main.loading() || self.context.loading() {
             return;
         }
-        let snapshot = if let Some(snapshot) = self.snapshot.get_untracked() {
-            snapshot
-        } else {
-            let (text, context) = self.selection.get_untracked();
-            if text.trim().is_empty() {
-                return;
-            }
-            let snapshot = Snapshot {
-                text,
-                context,
-                body: None,
-                release: None,
-            };
-            self.snapshot.set(Some(snapshot.clone()));
-            snapshot
+        let Some(snapshot) = self.current().filter(|s| !s.text.trim().is_empty()) else {
+            return;
         };
+        self.snapshot.set(Some(snapshot.clone()));
         let text = snapshot.body.as_deref().unwrap_or(&snapshot.text);
         if text.trim().is_empty() {
             self.main.state.set(ResultState::NoBody);
@@ -183,43 +164,30 @@ impl Translation {
     }
 
     pub fn view(&self) -> impl IntoElement + use<> {
-        let snapshot = self.snapshot;
-        let size_sig = self.size;
-        let result = self.main.state;
         let translator = self.clone();
         dynamic(move || {
-            let snapshot = snapshot.get()?;
-            let area_size = size_sig.get();
-            let point = snapshot.release;
-            let position = |width: f32, height: f32| {
-                let x = point.map_or(area_size.width.0 - width - 12., |p| p.x.0 + 8.);
-                let y = point.map_or(12., |p| p.y.0 + 8.);
-                (
-                    x.clamp(0., (area_size.width.0 - width).max(0.)),
-                    y.clamp(0., (area_size.height.0 - height).max(0.)),
-                )
+            let snapshot = translator.snapshot.get()?;
+            let area = translator.size.get();
+            let state = translator.main.state.get();
+            let (w, h) = if state == ResultState::Closed {
+                (64., 32.)
+            } else {
+                (396_f32.min(area.width.0), 248_f32.min(area.height.0))
             };
-            let state = result.get();
+            let (x, y) = snapshot
+                .release
+                .map_or((area.width.0 - w - 12., 12.), |p| (p.x.0 + 8., p.y.0 + 8.));
+            let popup = view()
+                .absolute()
+                .left(px(x.clamp(0., (area.width.0 - w).max(0.))))
+                .top(px(y.clamp(0., (area.height.0 - h).max(0.))))
+                .w(px(w))
+                .h(px(h));
+            let action = translator.clone();
             if state == ResultState::Closed {
-                let width = 64.;
-                let height = 32.;
-                let (x, y) = position(width, height);
-                let translator = translator.clone();
-                return Some(
-                    view()
-                        .absolute()
-                        .left(px(x))
-                        .top(px(y))
-                        .w(px(width))
-                        .h(px(height))
-                        .child(ui::translate_button(move || translator.translate()))
-                        .into_element(),
-                );
+                let button = ui::translate_button(move || action.translate());
+                return Some(popup.child(button).into_element());
             }
-            let width = 396_f32.min(area_size.width.0);
-            let height = 248_f32.min(area_size.height.0);
-            let (x, y) = position(width, height);
-            let close = translator.clone();
             let word = selected_word(&snapshot.text);
             let (status, body) = if word.is_some() {
                 let context = translator.context.state.get();
@@ -246,12 +214,7 @@ impl Translation {
                 (status, body)
             };
             Some(
-                view()
-                    .absolute()
-                    .left(px(x))
-                    .top(px(y))
-                    .w(px(width))
-                    .h(px(height))
+                popup
                     .rounded(|| nsh_base::theme().radius)
                     .border(stroke::BORDER)
                     .border_color(color::border)
@@ -259,9 +222,7 @@ impl Translation {
                     .overflow_hidden()
                     .test_id("translation-panel")
                     .child(
-                        view()
-                            .flex_row()
-                            .items_center()
+                        ui::row()
                             .gap(space::S2)
                             .h(size::PANEL_HEADER)
                             .pl(space::S3)
@@ -274,14 +235,11 @@ impl Translation {
                                     .flex_1(),
                             )
                             .children(status)
-                            .child(ui::tool_button(
-                                "close-translation",
-                                "关闭",
-                                || ui::Glyph::Ely(IconGlyph::Close),
-                                move || close.dismiss(),
-                            )),
+                            .child(ui::close_button("close-translation", move || {
+                                action.dismiss()
+                            })),
                     )
-                    .child(view().flex_1().min_h(px(0.)).p(space::S3).child(body))
+                    .child(ui::fill().p(space::S3).child(body))
                     .into_element(),
             )
         })
@@ -289,31 +247,12 @@ impl Translation {
 
     fn ordinary(&self, state: ResultState) -> AnyElement {
         match state {
-            ResultState::NoBody => view()
-                .flex_1()
-                .items_center()
-                .justify_center()
+            ResultState::NoBody => ui::centered()
                 .child(ui::body_text("未检测到正文，请重新选择"))
                 .into_element(),
-            ResultState::Loading(reason) => view()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap(space::S3)
-                .child(
-                    ely_nsh_base::spinner()
-                        .label("正在翻译")
-                        .variant(SpinnerVariant::Bars)
-                        .size(ElySize::Default),
-                )
-                .child(ui::muted_text(match reason {
-                    Some(reason) => format!("35B {reason}，已切换至 9B"),
-                    None => format!(
-                        "若 {} 秒内未响应，将自动切换至 9B",
-                        self.service.primary_timeout().as_secs()
-                    ),
-                }))
-                .into_element(),
+            ResultState::Loading(reason) => {
+                loading(reason, Some(self.service.primary_timeout().as_secs()))
+            }
             ResultState::Failed(error) => {
                 let translator = self.clone();
                 view()
@@ -334,26 +273,7 @@ impl Translation {
             }
             ResultState::Ready(reply) => {
                 let text = reply.text.to_string();
-                view()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .gap(space::S3)
-                    .child(
-                        scroll()
-                            .flex_1()
-                            .child(ui::body_text(text.clone()).select_text()),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_end()
-                            .pt(space::S2)
-                            .border_t(stroke::HAIRLINE)
-                            .border_color(ui::hairline)
-                            .child(copy_button(text)),
-                    )
-                    .into_element()
+                result_panel(ui::body_text(text.clone()).select_text(), None, Some(text))
             }
             ResultState::Closed => unreachable!(),
         }
@@ -363,29 +283,11 @@ impl Translation {
         let mut lines = Vec::new();
         let mut copy = Vec::new();
         let mut failed = false;
-        for (contextual, part) in [(false, main), (true, context)] {
-            let label = if contextual {
-                "此处译为"
-            } else {
-                "常用释义"
-            };
+        for (label, contextual, part) in [("常用释义", false, main), ("此处译为", true, context)]
+        {
             let content = match part {
                 ResultState::Closed | ResultState::NoBody => continue,
-                ResultState::Loading(reason) => view()
-                    .flex_row()
-                    .items_center()
-                    .gap(space::S2)
-                    .child(
-                        ely_nsh_base::spinner()
-                            .label("正在翻译")
-                            .variant(SpinnerVariant::Bars)
-                            .size(ElySize::Small),
-                    )
-                    .child(ui::muted_text(reason.map_or_else(
-                        || "翻译中".to_owned(),
-                        |why| format!("35B {why}，已切换至 9B"),
-                    )))
-                    .into_element(),
+                ResultState::Loading(reason) => loading(reason, None),
                 ResultState::Ready(reply) => {
                     let text = reply.text.to_string();
                     if contextual {
@@ -413,48 +315,65 @@ impl Translation {
                     .child(content),
             );
         }
-        let retry = self.clone();
-        view()
-            .flex_1()
-            .min_h(px(0.))
-            .gap(space::S3)
-            .child(
-                scroll()
-                    .flex_1()
-                    .child(view().gap(space::S3).children(lines)),
-            )
-            .child(
-                view()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap(space::S2)
-                    .pt(space::S2)
-                    .border_t(stroke::HAIRLINE)
-                    .border_color(ui::hairline)
-                    .when(
-                        failed && !self.main.loading() && !self.context.loading(),
-                        |bar| {
-                            bar.child(ui::accent_button(
-                                "retry-translation",
-                                "重试",
-                                move || retry.translate(),
-                            ))
-                        },
-                    )
-                    .when(!copy.is_empty(), |bar| {
-                        bar.child(copy_button(copy.join("\n")))
-                    }),
-            )
-            .into_element()
+        let can_retry = failed && !self.main.loading() && !self.context.loading();
+        result_panel(
+            view().gap(space::S3).children(lines),
+            can_retry.then(|| self.clone()),
+            (!copy.is_empty()).then(|| copy.join("\n")),
+        )
     }
+}
+
+fn loading(reason: Option<String>, seconds: Option<u64>) -> AnyElement {
+    let (panel, size) = match seconds {
+        Some(_) => (ui::centered().gap(space::S3), ElySize::Default),
+        None => (ui::row().gap(space::S2), ElySize::Small),
+    };
+    let label = match (reason, seconds) {
+        (Some(reason), _) => format!("35B {reason}，已切换至 9B"),
+        (_, Some(s)) => format!("若 {s} 秒内未响应，将自动切换至 9B"),
+        _ => "翻译中".to_owned(),
+    };
+    let spinner = ely_nsh_base::spinner()
+        .label("正在翻译")
+        .variant(SpinnerVariant::Bars)
+        .size(size);
+    panel
+        .child(spinner)
+        .child(ui::muted_text(label))
+        .into_element()
+}
+
+fn result_panel(
+    content: impl IntoElement,
+    retry: Option<Translation>,
+    copy: Option<String>,
+) -> AnyElement {
+    ui::fill()
+        .gap(space::S3)
+        .child(scroll().flex_1().child(content))
+        .child(
+            ui::row()
+                .justify_end()
+                .gap(space::S2)
+                .pt(space::S2)
+                .border_t(stroke::HAIRLINE)
+                .border_color(ui::hairline)
+                .children(retry.map(|translator| {
+                    ui::accent_button("retry-translation", "重试", move || {
+                        translator.translate()
+                    })
+                }))
+                .children(copy.map(copy_button)),
+        )
+        .into_element()
 }
 
 impl Part {
     fn new() -> Self {
         Self {
             state: signal(ResultState::Closed),
-            pending: Rc::new(Cell::new(None)),
+            pending: stored(None),
         }
     }
 
@@ -467,7 +386,7 @@ impl Part {
     }
 
     fn close(&self) {
-        if let Some(pending) = self.pending.take() {
+        if let Some(pending) = self.pending.replace(None) {
             pending.request.cancel();
             pending.timeout.cancel();
         }
@@ -480,17 +399,16 @@ impl Part {
         let reply = service.translate(query, text, move |reason| {
             result.set(ResultState::Loading(Some(reason)))
         });
-        let pending = self.pending.clone();
+        let pending = self.pending;
         let timeout = set_timeout(TOTAL_TIMEOUT, move || {
-            if let Some(active) = pending.take() {
+            if let Some(active) = pending.replace(None) {
                 active.request.cancel();
                 result.set(ResultState::Failed("翻译超时，请稍后重试。".into()));
             }
         });
-        let pending = self.pending.clone();
         let request = spawn(async move {
             let reply = reply.await;
-            if let Some(active) = pending.take() {
+            if let Some(active) = pending.replace(None) {
                 active.timeout.cancel();
                 result.set(match reply {
                     Ok(translation) => ResultState::Ready(translation),
@@ -498,35 +416,20 @@ impl Part {
                 });
             }
         });
-        self.pending.set(Some(Pending { request, timeout }));
+        self.pending.replace(Some(Pending { request, timeout }));
     }
 }
 
 fn copy_button(text: String) -> impl IntoElement {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum CopyState {
-        Idle,
-        Copied,
-        Failed,
-    }
-    let copied = signal(CopyState::Idle);
-    ely_nsh_base::button()
-        .test_id("copy-translation")
-        .label(move || match copied.get() {
-            CopyState::Idle => SharedString::from("复制译文"),
-            CopyState::Copied => SharedString::from("已复制"),
-            CopyState::Failed => SharedString::from("复制失败，重试"),
-        })
-        .variant(ely_nsh_base::ButtonVariant::Outline)
-        .size(ElySize::Small)
-        .on_press(move || {
-            let answer = set_clipboard_text(text.clone());
-            spawn(async move {
-                let next = match answer.await {
-                    nsh_core::element::ClipboardWrite::Failed => CopyState::Failed,
-                    _ => CopyState::Copied,
-                };
-                copied.set(next);
-            });
-        })
+    let label = signal(SharedString::from("复制译文"));
+    ui::outline_button("copy-translation", label, move || {
+        let answer = set_clipboard_text(text.clone());
+        spawn(async move {
+            let next = match answer.await {
+                nsh_core::element::ClipboardWrite::Failed => "复制失败，重试",
+                _ => "已复制",
+            };
+            label.set(next.into());
+        });
+    })
 }

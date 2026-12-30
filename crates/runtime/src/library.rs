@@ -6,7 +6,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -18,6 +18,17 @@ pub struct ImportOutcome {
     pub error: Option<String>,
 }
 
+impl ImportOutcome {
+    fn failure(path: PathBuf, status: &str, error: impl ToString) -> Self {
+        Self {
+            path,
+            status: status.into(),
+            id: None,
+            error: Some(error.to_string()),
+        }
+    }
+}
+
 pub struct Library {
     pub paths: AppPaths,
     db: Connection,
@@ -27,6 +38,9 @@ pub struct Library {
 
 impl Library {
     pub fn open(paths: AppPaths) -> Result<Self> {
+        Ok(Self::load(paths)?.0)
+    }
+    pub fn load(paths: AppPaths) -> Result<(Self, Vec<Book>, Settings, Workspace)> {
         paths.create()?;
         let lock = OpenOptions::new()
             .create(true)
@@ -55,10 +69,10 @@ impl Library {
             _lock: lock,
             diagnostics: Default::default(),
         };
-        library.recover()?;
-        library.settings()?;
-        library.workspace()?;
-        Ok(library)
+        let books = library.recover()?;
+        let settings = library.settings()?;
+        let workspace = library.workspace()?;
+        Ok((library, books, settings, workspace))
     }
     pub fn diagnostics(&self) -> Vec<String> {
         self.diagnostics.borrow().clone()
@@ -81,35 +95,23 @@ impl Library {
         let mut files = Vec::new();
         let mut results = Vec::new();
         for root in roots {
-            collect_files(root, true, 0, &mut 0, &mut files, &mut results);
+            collect_files(root, 0, &mut 0, &mut files, &mut results);
         }
         files.sort();
         files.dedup();
-        for path in files {
-            let outcome = match self.import_file(&path) {
-                Ok((id, status)) => ImportOutcome {
-                    path,
-                    id: Some(id),
-                    status: status.into(),
-                    error: None,
-                },
-                Err(e) => ImportOutcome {
-                    path,
-                    id: None,
-                    status: "failed".into(),
-                    error: Some(e.to_string()),
-                },
-            };
-            results.push(outcome);
-        }
+        results.extend(files.into_iter().map(|path| match self.import_file(&path) {
+            Ok((id, status)) => ImportOutcome {
+                path,
+                id: Some(id),
+                status: status.into(),
+                error: None,
+            },
+            Err(e) => ImportOutcome::failure(path, "failed", e),
+        }));
         results
     }
     fn import_file(&mut self, source: &Path) -> Result<(BookId, &'static str)> {
-        let format = source
-            .extension()
-            .and_then(|s| s.to_str())
-            .and_then(Format::from_extension)
-            .context("仅支持 PDF 和 EPUB")?;
+        let format = file_format(source).context("仅支持 PDF 和 EPUB")?;
         let mut input = File::open(source)?;
         ensure!(
             input.metadata()?.len() <= 512 * 1024 * 1024,
@@ -150,7 +152,7 @@ impl Library {
                     fs::remove_file(&staging)?;
                     return Ok((id, "duplicate"));
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Err(error) if error.kind() == ErrorKind::NotFound => {
                     fs::rename(&staging, &target)?;
                     sync_directory(&self.paths.books())?;
                     return Ok((id, "restored"));
@@ -159,21 +161,18 @@ impl Library {
             }
         }
         let fallback = source.file_stem().unwrap_or_default().to_string_lossy();
-        let (metadata, cover) = formats::inspect(&staging, format, &fallback)?;
-        if format == Format::Epub {
-            crate::epub::EpubBook::open(&staging)?;
-        }
+        let (metadata, cover) = formats::inspect_book(&staging, format, &fallback, true)?;
         let filename = managed_name(&digest, &metadata.title, format);
         let target = self.paths.books().join(&filename);
         fs::rename(&staging, &target)?;
         sync_directory(&self.paths.books())?;
-        let cover_name = cover
-            .map(|bytes| -> Result<String> {
-                let name = format!("{digest}.png");
-                atomic_write(&self.paths.cache.join(&name), &bytes)?;
-                Ok(name)
-            })
-            .transpose()?;
+        let cover_name = if let Some(bytes) = cover {
+            let name = format!("{digest}.png");
+            atomic_write(&self.paths.cache.join(&name), &bytes)?;
+            Some(name)
+        } else {
+            None
+        };
         let inserted = self.db.execute("INSERT INTO books(digest,format,metadata,title,filename,cover,recency) SELECT ?1,?2,?3,?4,?5,?6,COALESCE(MAX(recency),0)+1 FROM books", params![digest, format.extension(), serde_json::to_string(&metadata)?, metadata.title, filename, cover_name]);
         if let Err(e) = inserted {
             let _ = fs::remove_file(target);
@@ -216,9 +215,7 @@ impl Library {
     pub fn delete(&mut self, id: BookId) -> Result<()> {
         let book = self.book(id)?;
         self.db.execute("DELETE FROM books WHERE id=?1", [id.0])?;
-        let mut workspace = self.workspace()?;
-        workspace.close(id);
-        self.save_workspace(&workspace)?;
+        self.write_workspace(&self.workspace()?)?;
         remove_if_exists(&self.path(&book))?;
         if let Some(cover) = book.cover {
             remove_if_exists(&self.paths.cache.join(cover))?;
@@ -245,22 +242,30 @@ impl Library {
         )
     }
     pub fn workspace(&self) -> Result<Workspace> {
-        let mut value: Workspace =
-            self.read_json(&self.paths.state.join("workspace.json"), |_| true)?;
-        let books = self.books()?;
-        value.retain(|id| books.iter().any(|b| b.id == id));
+        let value = self.read_json(&self.paths.state.join("workspace.json"), |_| true)?;
+        self.valid_workspace(value)
+    }
+    fn valid_workspace(&self, mut value: Workspace) -> Result<Workspace> {
+        let mut query = self.db.prepare_cached("SELECT 1 FROM books WHERE id=?1")?;
+        let mut valid = std::collections::HashSet::new();
+        for &id in &value.tabs {
+            if query.exists([id.0])? {
+                valid.insert(id);
+            }
+        }
+        value.retain(|id| valid.contains(&id));
         Ok(value)
     }
     pub fn save_workspace(&mut self, value: &Workspace) -> Result<()> {
-        let mut value = value.clone();
-        let books = self.books()?;
-        value.retain(|id| books.iter().any(|b| b.id == id));
+        self.write_workspace(&self.valid_workspace(value.clone())?)
+    }
+    fn write_workspace(&self, value: &Workspace) -> Result<()> {
         atomic_write(
             &self.paths.state.join("workspace.json"),
-            &serde_json::to_vec_pretty(&value)?,
+            &serde_json::to_vec_pretty(value)?,
         )
     }
-    fn recover(&mut self) -> Result<()> {
+    fn recover(&mut self) -> Result<Vec<Book>> {
         for entry in fs::read_dir(self.paths.data.join("staging"))? {
             let path = entry?.path();
             if path.is_file() {
@@ -268,25 +273,23 @@ impl Library {
             }
         }
         let books = self.books()?;
-        for book in books {
-            if !self.path(&book).is_file() {
+        for book in &books {
+            let path = self.path(book);
+            if !path.is_file() {
                 self.diagnostics.borrow_mut().push(format!(
                     "《{}》的托管文件缺失，请重新导入原书或恢复 {}",
                     book.display_title,
-                    self.path(&book).display()
+                    path.display()
                 ));
-            } else if book
-                .cover
-                .as_ref()
-                .is_some_and(|name| !self.paths.cache.join(name).is_file())
+            } else if let Some(name) = &book.cover
+                && !self.paths.cache.join(name).is_file()
                 && let Ok((_, Some(bytes))) =
-                    formats::inspect(&self.path(&book), book.format, &book.metadata.title)
+                    formats::inspect(&path, book.format, &book.metadata.title)
             {
-                let name = book.cover.as_ref().expect("已有封面记录");
                 atomic_write(&self.paths.cache.join(name), &bytes)?;
             }
         }
-        Ok(())
+        Ok(books)
     }
     fn read_json<T: DeserializeOwned + Default>(
         &self,
@@ -295,49 +298,44 @@ impl Library {
     ) -> Result<T> {
         let bytes = match fs::read(path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(T::default()),
             Err(e) => return Err(e.into()),
         };
-        match serde_json::from_slice::<T>(&bytes) {
-            Ok(value) if valid(&value) => Ok(value),
-            _ => {
-                let mut sequence = 0;
-                let backup = loop {
-                    let backup = path.with_file_name(format!(
-                        "{}.corrupt-{sequence}",
-                        path.file_name().unwrap().to_string_lossy()
-                    ));
-                    match OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&backup)
-                    {
-                        Ok(mut file) => {
-                            file.write_all(&bytes)?;
-                            file.sync_all()?;
-                            break backup;
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                            if fs::read(&backup)? == bytes {
-                                break backup;
-                            }
-                            sequence += 1;
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                };
-                sync_directory(path.parent().context("没有父目录")?)?;
-                let message = format!(
-                    "{} 已损坏，使用默认值。原文件保存在 {}",
-                    path.display(),
-                    backup.display()
-                );
-                if !self.diagnostics.borrow().contains(&message) {
-                    self.diagnostics.borrow_mut().push(message);
-                }
-                Ok(T::default())
-            }
+        if let Ok(value) = serde_json::from_slice::<T>(&bytes)
+            && valid(&value)
+        {
+            return Ok(value);
         }
+        let name = path.file_name().context("没有文件名")?.to_string_lossy();
+        let mut sequence = 0;
+        let backup = loop {
+            let backup = path.with_file_name(format!("{name}.corrupt-{sequence}"));
+            match File::create_new(&backup) {
+                Ok(mut file) => {
+                    file.write_all(&bytes)?;
+                    file.sync_all()?;
+                    break backup;
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    if fs::read(&backup)? == bytes {
+                        break backup;
+                    }
+                    sequence += 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        };
+        sync_directory(path.parent().context("没有父目录")?)?;
+        let message = format!(
+            "{} 已损坏，使用默认值。原文件保存在 {}",
+            path.display(),
+            backup.display()
+        );
+        let mut diagnostics = self.diagnostics.borrow_mut();
+        if !diagnostics.contains(&message) {
+            diagnostics.push(message);
+        }
+        Ok(T::default())
     }
 }
 
@@ -358,73 +356,49 @@ fn decode_book(row: &Row<'_>) -> Result<Book> {
     })
 }
 
+fn file_format(path: &Path) -> Option<Format> {
+    Format::from_extension(path.extension()?.to_str()?)
+}
+
 fn collect_files(
     path: &Path,
-    root: bool,
     depth: usize,
     visited: &mut usize,
     files: &mut Vec<PathBuf>,
     results: &mut Vec<ImportOutcome>,
 ) {
-    let mut skipped = None;
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<Option<&str>> {
         *visited += 1;
-        if root && fs::symlink_metadata(path)?.file_type().is_symlink() {
-            collect_files(
-                &fs::canonicalize(path)?,
-                true,
-                depth,
-                visited,
-                files,
-                results,
-            );
-            return Ok(());
+        let meta = fs::symlink_metadata(path)?;
+        if depth == 0 && meta.is_symlink() {
+            let target = fs::canonicalize(path)?;
+            collect_files(&target, depth, visited, files, results);
+            return Ok(None);
         }
         ensure!(*visited <= 100_000 && depth <= 64, "文件夹遍历超过安全上限");
-        let meta = if root {
-            fs::metadata(path)?
-        } else {
-            fs::symlink_metadata(path)?
-        };
-        if meta.file_type().is_symlink() {
-            skipped = Some("跳过嵌套符号链接，避免循环或越界".to_string());
+        if meta.is_symlink() {
+            return Ok(Some("跳过嵌套符号链接，避免循环或越界"));
         } else if meta.is_file() {
-            let supported = path
-                .extension()
-                .and_then(|v| v.to_str())
-                .and_then(Format::from_extension)
-                .is_some();
-            if root || supported {
-                files.push(path.into());
-            } else {
-                skipped = Some("非 PDF/EPUB 文件".into());
+            if depth != 0 && file_format(path).is_none() {
+                return Ok(Some("非 PDF/EPUB 文件"));
             }
+            files.push(path.into());
         } else if meta.is_dir() {
             for entry in fs::read_dir(path)? {
                 if *visited >= 100_000 {
                     bail!("文件夹遍历超过 100000 项上限");
                 }
-                collect_files(&entry?.path(), false, depth + 1, visited, files, results);
+                collect_files(&entry?.path(), depth + 1, visited, files, results);
             }
         } else {
-            skipped = Some("非常规文件".into());
+            return Ok(Some("非常规文件"));
         }
-        Ok(())
+        Ok(None)
     })();
-    if let Err(e) = result {
-        results.push(ImportOutcome {
-            path: path.into(),
-            status: "failed".into(),
-            id: None,
-            error: Some(e.to_string()),
-        });
-    } else if let Some(reason) = skipped {
-        results.push(ImportOutcome {
-            path: path.into(),
-            status: "skipped".into(),
-            id: None,
-            error: Some(reason),
-        });
+    match result {
+        Err(e) => results.push(ImportOutcome::failure(path.into(), "failed", e)),
+        Ok(Some(reason)) => results.push(ImportOutcome::failure(path.into(), "skipped", reason)),
+        Ok(None) => {}
     }
 }
 
@@ -448,7 +422,7 @@ fn managed_name(digest: &str, title: &str, format: Format) -> String {
 fn remove_if_exists(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
-    app::{Panel, State},
-    ui::{self, Glyph},
+    app::{Catalog, Panel, State},
+    ui,
 };
 use ely_nsh_base::{
     AlertDialogVariant, DialogVariant, IconGlyph, Size as ElySize,
@@ -15,45 +15,41 @@ use nsh_core::{
     prelude::*,
 };
 use reader_core::{Book, BookId, ShelfLayout};
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
 pub fn layout_button(app: Rc<State>) -> impl IntoElement {
     let settings = app.settings;
-    let target = computed(move || match settings.with(|s| s.shelf) {
-        ShelfLayout::Cards => ("切换到列表模式", Glyph::Ely(IconGlyph::Menu)),
-        ShelfLayout::List => ("切换到卡片模式", Glyph::Ely(IconGlyph::Grid)),
-    });
-    ui::tool_button(
+    ui::toggle_button(
         "shelf-layout",
-        move || target.get().0,
-        move || target.get().1,
-        move || {
-            app.configure(|s| {
-                s.shelf = match s.shelf {
-                    ShelfLayout::Cards => ShelfLayout::List,
-                    ShelfLayout::List => ShelfLayout::Cards,
-                };
-            });
+        move || match settings.with(|s| s.shelf) {
+            ShelfLayout::Cards => ("切换到列表模式", IconGlyph::Menu.into()),
+            ShelfLayout::List => ("切换到卡片模式", IconGlyph::Grid.into()),
         },
+        move || toggle_layout(&app),
     )
 }
 
-pub fn view(app: Rc<State>) -> impl IntoElement {
+pub fn toggle_layout(app: &Rc<State>) {
+    app.configure(|s| {
+        s.shelf = match s.shelf {
+            ShelfLayout::Cards => ShelfLayout::List,
+            ShelfLayout::List => ShelfLayout::Cards,
+        };
+    });
+}
+
+pub fn content(app: Rc<State>) -> impl IntoElement {
     let books = app.books;
     let settings_sheet = crate::settings::shelf_sheet(app.clone());
     let width = signal(1100.);
-    let layout = computed({
-        let settings = app.settings;
-        move || settings.with(|s| s.shelf)
-    });
-    nsh_core::prelude::view()
-        .flex_1()
+    let settings = app.settings;
+    let layout = computed(move || settings.with(|s| s.shelf));
+    ui::fill()
         .min_w(px(0.))
-        .min_h(px(0.))
         .on_layout(move |bounds: &Bounds<Points>| width.set(bounds.size.width.0))
         .child(dynamic(move || {
             let books = books.get();
-            if books.is_empty() {
+            if books.ordered.is_empty() {
                 return empty_view(app.clone()).into_element();
             }
             match layout.get() {
@@ -66,34 +62,25 @@ pub fn view(app: Rc<State>) -> impl IntoElement {
 
 fn empty_view(app: Rc<State>) -> impl IntoElement {
     let busy = app.busy;
-    let import_files = app.clone();
-    nsh_core::prelude::view()
-        .flex_1()
-        .items_center()
-        .justify_center()
+    ui::centered()
         .gap(space::S5)
         .child(ui::open_book())
         .child(ui::empty_message(
             "书架为空",
             "支持本地 PDF 和 EPUB，导入后保留原文件不动。",
         ))
-        .child(
-            nsh_core::prelude::view()
-                .gap(space::S2)
-                .child(
-                    ui::import_button(false, move || import_files.choose_import(false))
-                        .disabled(busy),
-                )
-                .child(ui::import_button(true, move || app.choose_import(true)).disabled(busy)),
-        )
+        .child(view().gap(space::S2).children([false, true].map(|folder| {
+            let app = app.clone();
+            ui::import_button(folder, move || app.choose_import(folder)).disabled(busy)
+        })))
 }
 
-fn cards(app: Rc<State>, width: Signal<f32>, books: Vec<Book>) -> impl IntoElement {
+fn cards(app: Rc<State>, width: Signal<f32>, books: Rc<Catalog>) -> impl IntoElement {
     const INSET: f32 = 20.;
     const GAP: f32 = 16.;
     const MIN_CARD_WIDTH: f32 = 204.;
 
-    let count = books.len();
+    let count = books.ordered.len();
     let columns = computed(move || {
         (((width.get() - 2. * INSET + GAP) / (MIN_CARD_WIDTH + GAP)).floor() as usize).max(1)
     });
@@ -101,7 +88,7 @@ fn cards(app: Rc<State>, width: Signal<f32>, books: Vec<Book>) -> impl IntoEleme
         .flex_1()
         .test_id("shelf-cards")
         .child(
-            nsh_core::prelude::view()
+            view()
                 .px(px(INSET))
                 .pt(space::S4)
                 .pb(space::S1)
@@ -118,13 +105,13 @@ fn cards(app: Rc<State>, width: Signal<f32>, books: Vec<Book>) -> impl IntoEleme
                 ((width.get() - 2. * INSET - GAP * (columns - 1) as f32) / columns as f32)
                     .clamp(0., 300.)
             };
-            nsh_core::prelude::view()
+            view()
                 .px(px(INSET))
                 .pt(space::S3)
                 .pb(px(INSET))
                 .gap(px(GAP))
-                .children(books.chunks(columns).map(move |books| {
-                    nsh_core::prelude::view()
+                .children(books.ordered.chunks(columns).map(move |books| {
+                    view()
                         .flex_row()
                         .gap(px(GAP))
                         .children(books.iter().map(|book| card(app.clone(), book, card_width)))
@@ -135,7 +122,8 @@ fn cards(app: Rc<State>, width: Signal<f32>, books: Vec<Book>) -> impl IntoEleme
 fn cover(app: &State, book: &Book) -> Option<ImageSrc> {
     let filename = book.cover.as_ref()?;
     let bytes = std::fs::read(app.paths.cache.join(filename)).ok()?;
-    ui::decoded_image(&bytes).map(|(src, _, _)| src)
+    let img = image::load_from_memory(&bytes).ok()?.into_rgba8();
+    Some(ImageSrc::rgba(img.width(), img.height(), img.into_raw()))
 }
 
 fn card<F: Fn() -> f32 + 'static>(
@@ -144,14 +132,13 @@ fn card<F: Fn() -> f32 + 'static>(
     width: F,
 ) -> impl IntoElement + use<F> {
     let id = book.id;
-    let title = book.display_title.clone();
-    let authors = authors(book);
-    let date = book.metadata.year;
+    let title = &book.display_title;
     let cover = cover(&app, book);
-    let context_app = app.clone();
+    let panel = app.panel;
+    let open = move || app.open(id);
     ui::book_card_frame(width)
         .on_context_menu(move |e: &nsh_core::ContextMenuEvent| {
-            menu(context_app.clone(), id, Some(e.page_position))
+            menu(panel, id, Some(e.page_position))
         })
         .child(
             state_transition(nsh_base::button())
@@ -169,10 +156,7 @@ fn card<F: Fn() -> f32 + 'static>(
                 .hover(|s| s.bg(color::muted).border_color(color::border))
                 .active(|s| s.opacity(0.8))
                 .focus_visible(|s| s.outline(stroke::FOCUS).outline_color(color::ring))
-                .on_press({
-                    let app = app.clone();
-                    move || app.open(id)
-                })
+                .on_press(open.clone())
                 .child(match cover {
                     Some(cover) => image(cover)
                         .w_full()
@@ -183,29 +167,25 @@ fn card<F: Fn() -> f32 + 'static>(
                 }),
         )
         .child(
-            nsh_core::prelude::view()
+            view()
                 .gap(px(2.))
-                .child(
-                    ui::book_title_button(&format!("open-{}", id.0), title.clone().into(), true, {
-                        let app = app.clone();
-                        move || app.open(id)
-                    })
-                    .w_full(),
-                )
-                .child(ui::muted_text(authors).truncate()),
+                .child(ui::book_title_button(book, true, open).w_full())
+                .child(ui::muted_text(authors(book)).truncate()),
         )
         .child(
-            nsh_core::prelude::view()
-                .flex_row()
-                .items_center()
+            ui::row()
                 .gap(space::S2)
                 .pt(space::S2)
                 .border_t(stroke::HAIRLINE)
                 .border_color(ui::hairline)
                 .child(ui::format_badge(book.format))
-                .children(date.map(|year| ui::mono_muted(year.to_string())))
-                .child(nsh_core::prelude::view().flex_1())
-                .child(menu_button(app, id, &title)),
+                .children(
+                    book.metadata
+                        .year
+                        .map(|year| ui::mono_muted(year.to_string())),
+                )
+                .child(view().flex_1())
+                .child(menu_button(panel, book)),
         )
 }
 
@@ -223,21 +203,19 @@ fn date(book: &Book) -> String {
         .map_or_else(|| "出版年份未知".into(), |y| y.to_string())
 }
 
-fn table(app: Rc<State>, books: Vec<Book>) -> impl IntoElement {
+fn table(app: Rc<State>, books: Rc<Catalog>) -> impl IntoElement {
     const FORMAT_AND_MENU_WIDTH: f32 = 128.;
 
     let widths = app.widths;
     scroll().horizontal().flex_1().test_id("shelf-table").child(
-        nsh_core::prelude::view()
+        view()
             .flex_1()
             .min_w(move || {
                 px(widths.map(|width| width.get()).iter().sum::<f32>() + FORMAT_AND_MENU_WIDTH)
             })
             .child(
-                nsh_core::prelude::view()
-                    .flex_row()
+                ui::row()
                     .flex_shrink_0()
-                    .items_center()
                     .h(px(38.))
                     .bg(color::card)
                     .border_b(stroke::HAIRLINE)
@@ -251,30 +229,30 @@ fn table(app: Rc<State>, books: Vec<Book>) -> impl IntoElement {
                     )
                     .child(ui::muted_text("格式").px(space::S3)),
             )
-            .child(scroll().flex_1().child(
-                nsh_core::prelude::view().children(books.iter().map(|book| row(app.clone(), book))),
-            )),
+            .child(
+                scroll().flex_1().child(
+                    view().children(books.ordered.iter().map(|book| row(app.clone(), book))),
+                ),
+            ),
     )
 }
 
 fn column_header(index: usize, title: &'static str, width: Signal<f32>) -> impl IntoElement {
-    let start = Rc::new(Cell::new((0., 0.)));
-    let dragging = signal(false);
-    nsh_core::prelude::view()
+    let drag = signal(None::<(f32, f32)>);
+    let finish = move |_: &ResponderEvent| drag.set(None);
+    ui::row()
         .w(move || px(width.get()))
         .flex_shrink_0()
         .h_full()
-        .flex_row()
-        .items_center()
         .child(ui::muted_text(title).px(space::S3).flex_1())
         .child(
-            state_transition(nsh_core::prelude::view())
+            state_transition(view())
                 .test_id(&format!("resize-column-{index}"))
                 .w(space::S2)
                 .h_full()
                 .border_r(stroke::HAIRLINE)
                 .border_color(move || {
-                    if dragging.get() {
+                    if drag.get().is_some() {
                         color::accent()
                     } else {
                         ui::hairline()
@@ -282,116 +260,87 @@ fn column_header(index: usize, title: &'static str, width: Signal<f32>) -> impl 
                 })
                 .hover(|s| s.border_r(stroke::BORDER).border_color(color::accent))
                 .claim_touches(TouchClaim::on_start())
-                .on_responder_grant({
-                    let start = start.clone();
-                    move |e: &ResponderEvent| {
-                        dragging.set(true);
-                        start.set((e.page.x.0, width.get_untracked()));
-                    }
+                .on_responder_grant(move |e: &ResponderEvent| {
+                    drag.set(Some((e.page.x.0, width.get_untracked())));
                 })
                 .on_responder_move(move |e: &ResponderEvent| {
-                    let (x, before) = start.get();
-                    width.set((before + e.page.x.0 - x).clamp(64., 1200.));
+                    if let Some((x, before)) = drag.get_untracked() {
+                        width.set((before + e.page.x.0 - x).clamp(64., 1200.));
+                    }
                 })
-                .on_responder_release(move |_: &ResponderEvent| dragging.set(false))
-                .on_responder_terminate(move |_: &ResponderEvent| dragging.set(false)),
+                .on_responder_release(finish)
+                .on_responder_terminate(finish),
         )
+}
+
+fn cell<E: Styled>(width: Signal<f32>, element: E) -> E {
+    element
+        .px(space::S3)
+        .w(move || px(width.get()))
+        .flex_shrink_0()
 }
 
 fn row(app: Rc<State>, book: &Book) -> impl IntoElement + use<> {
     let id = book.id;
     let w = app.widths;
     let cover = cover(&app, book);
-    let row_app = app.clone();
-    state_transition(nsh_core::prelude::view())
-        .flex_row()
-        .items_center()
+    let panel = app.panel;
+    state_transition(ui::row())
         .h(px(56.))
         .border_b(stroke::HAIRLINE)
         .border_color(ui::hairline)
         .bg(color::background)
         .hover(|s| s.bg(color::secondary))
         .on_context_menu(move |e: &nsh_core::ContextMenuEvent| {
-            menu(row_app.clone(), id, Some(e.page_position))
+            menu(panel, id, Some(e.page_position))
         })
         .child(
-            nsh_core::prelude::view()
-                .w(move || px(w[0].get()))
-                .flex_shrink_0()
-                .px(space::S3)
-                .child(match cover {
-                    Some(cover) => nsh_core::prelude::view()
-                        .w(px(34.))
-                        .h(px(44.))
-                        .rounded(radius::KEY)
-                        .border(stroke::HAIRLINE)
-                        .border_color(ui::hairline)
-                        .bg(color::card)
-                        .overflow_hidden()
-                        .child(
-                            image(cover)
-                                .w_full()
-                                .h_full()
-                                .object_fit(nsh_core::ResizeMode::Contain),
-                        )
-                        .into_element(),
-                    None => ui::cover_placeholder(34., 44.).into_element(),
-                }),
+            cell(w[0], view()).child(match cover {
+                Some(cover) => view()
+                    .w(px(34.))
+                    .h(px(44.))
+                    .rounded(radius::KEY)
+                    .border(stroke::HAIRLINE)
+                    .border_color(ui::hairline)
+                    .bg(color::card)
+                    .overflow_hidden()
+                    .child(
+                        image(cover)
+                            .w_full()
+                            .h_full()
+                            .object_fit(nsh_core::ResizeMode::Contain),
+                    )
+                    .into_element(),
+                None => ui::cover_placeholder(34., 44.).into_element(),
+            }),
         )
-        .child(
-            ui::book_title_button(
-                &format!("open-{}", id.0),
-                book.display_title.clone().into(),
-                false,
-                {
-                    let app = app.clone();
-                    move || app.open(id)
-                },
-            )
-            .w(move || px(w[1].get()))
-            .px(space::S3)
-            .flex_shrink_0(),
-        )
-        .child(
-            ui::muted_text(authors(book))
-                .px(space::S3)
-                .w(move || px(w[2].get()))
-                .flex_shrink_0()
-                .truncate(),
-        )
-        .child(
-            ui::mono_muted(date(book))
-                .px(space::S3)
-                .w(move || px(w[3].get()))
-                .flex_shrink_0()
-                .truncate(),
-        )
-        .child(
-            nsh_core::prelude::view()
-                .pl(space::S3)
-                .child(ui::format_badge(book.format)),
-        )
-        .child(nsh_core::prelude::view().flex_1().min_w(space::S2))
-        .child(menu_button(app, id, &book.display_title).mr(space::S3))
+        .child(cell(
+            w[1],
+            ui::book_title_button(book, false, move || app.open(id)),
+        ))
+        .child(cell(w[2], ui::muted_text(authors(book)).truncate()))
+        .child(cell(w[3], ui::mono_muted(date(book)).truncate()))
+        .child(view().pl(space::S3).child(ui::format_badge(book.format)))
+        .child(view().flex_1().min_w(space::S2))
+        .child(menu_button(panel, book).mr(space::S3))
 }
 
-fn menu_button(app: Rc<State>, id: BookId, title: &str) -> nsh_base::ButtonElement {
+fn menu_button(panel: Signal<Option<Panel>>, book: &Book) -> nsh_base::ButtonElement {
+    let id = book.id;
+    let title = &book.display_title;
     ui::tool_button(
         &format!("book-menu-{}", id.0),
         "更多操作",
-        || Glyph::Ely(IconGlyph::More),
-        move || menu(app.clone(), id, None),
+        IconGlyph::More,
+        move || menu(panel, id, None),
     )
     .accessibility_label(Some(SharedString::from(format!("《{title}》的更多操作"))))
 }
 
-fn menu(app: Rc<State>, id: BookId, at: Option<Point<Points>>) {
+fn menu(panel: Signal<Option<Panel>>, id: BookId, at: Option<Point<Points>>) {
     let items = vec![
-        MenuItem::new("重命名…").on_select({
-            let app = app.clone();
-            move || app.panel.set(Some(Panel::Rename(id)))
-        }),
-        MenuItem::new("删除…").on_select(move || app.panel.set(Some(Panel::Delete(id)))),
+        MenuItem::new("重命名…").on_select(move || panel.set(Some(Panel::Rename(id)))),
+        MenuItem::new("删除…").on_select(move || panel.set(Some(Panel::Delete(id)))),
     ];
     let _answer = match at {
         Some(at) => desktop::popup_menu_at(items, at),
@@ -402,68 +351,53 @@ fn menu(app: Rc<State>, id: BookId, at: Option<Point<Points>>) {
 pub fn rename_dialog(app: Rc<State>, id: BookId) -> Option<impl IntoElement> {
     let title = signal(app.book(id)?.display_title);
     let invalid = signal(false);
-    let submit = {
-        let app = app.clone();
-        move |value: String| {
-            if value.trim().is_empty() {
-                invalid.set(true);
-            } else {
-                invalid.set(false);
-                app.rename(id, value);
-            }
+    let panel = app.panel;
+    let cancel = move || panel.set(None);
+    let submit = move |value: &String| {
+        let empty = value.trim().is_empty();
+        invalid.set(empty);
+        if !empty {
+            app.rename(id, value.clone());
         }
     };
+    let field = ely_nsh_base::text_field()
+        .test_id("rename-input")
+        .label("书名")
+        .value(move || SharedString::from(title.get()))
+        .invalid(invalid)
+        .on_change(move |value: &String| {
+            title.set(value.clone());
+            if !value.trim().is_empty() {
+                invalid.set(false);
+            }
+        })
+        .on_submit(submit.clone());
     Some(
         ely_nsh_base::dialog()
             .open(true)
             .title("重命名书籍")
             .variant(DialogVariant::Outline)
             .size(ElySize::Small)
-            .on_close({
-                let app = app.clone();
-                move || app.panel.set(None)
-            })
-            .child(ui::auto_focus_text_field(
-                "rename-input",
-                "书名",
-                title,
-                invalid,
-                move || {
-                    if invalid.get() {
-                        SharedString::from("书名不能为空")
-                    } else {
-                        SharedString::default()
-                    }
-                },
-                move |value: &str| {
-                    title.set(value.to_owned());
-                    if invalid.get_untracked() && !value.trim().is_empty() {
-                        invalid.set(false);
-                    }
-                },
-                {
-                    let submit = submit.clone();
-                    move |value: &str| submit(value.to_owned())
-                },
-            ))
+            .on_close(cancel)
+            .child(view().gap(space::S1).child(field).child(when(invalid, || {
+                ui::muted_text("书名不能为空").text_color(color::destructive)
+            })))
             .child(
-                nsh_core::prelude::view()
+                view()
                     .flex_row()
                     .justify_end()
                     .gap(space::S2)
                     .pt(space::S2)
-                    .child(ui::outline_button("cancel", "取消", {
-                        let app = app.clone();
-                        move || app.panel.set(None)
-                    }))
+                    .child(ui::outline_button("cancel", "取消", cancel))
                     .child(ui::accent_button("confirm-rename", "保存", move || {
-                        submit(title.get_untracked())
+                        submit(&title.get_untracked())
                     })),
             ),
     )
 }
 
 pub fn delete_dialog(app: Rc<State>, id: BookId) -> Option<impl IntoElement> {
+    let panel = app.panel;
     let book = app.book(id)?;
     Some(
         ely_nsh_base::alert_dialog()
@@ -473,10 +407,7 @@ pub fn delete_dialog(app: Rc<State>, id: BookId) -> Option<impl IntoElement> {
             .body("托管副本和阅读进度将被删除，原始源文件不受影响。")
             .cancel("取消")
             .confirm("删除")
-            .on_cancel({
-                let app = app.clone();
-                move || app.panel.set(None)
-            })
+            .on_cancel(move || panel.set(None))
             .on_confirm(move || app.delete(id)),
     )
 }

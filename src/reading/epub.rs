@@ -1,5 +1,5 @@
 use super::{
-    Document, Reading,
+    Reading,
     translation::word::{marked_sentence, selected_word},
 };
 use crate::ui;
@@ -9,7 +9,7 @@ use nsh_platform_linux::{
     gtk4::{self as gtk, gio, glib, prelude::*},
 };
 use reader_core::EpubSettings;
-use reader_runtime::epub::{WEB_ORIGIN, WEB_SCHEME, WebPublication, book_href};
+use reader_runtime::epub::{EpubBook, WEB_ORIGIN, WEB_SCHEME, WebPublication, book_href};
 use serde_json::{Value, json};
 use std::{
     cell::RefCell,
@@ -36,10 +36,7 @@ const CSP: &str = concat!(
 static PUBLICATIONS: Mutex<BTreeMap<u64, Arc<WebPublication>>> = Mutex::new(BTreeMap::new());
 static NEXT_PUBLICATION: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn pane(reader: Rc<Reading>, document: Arc<Document>) -> impl IntoElement {
-    let Document::Epub(book) = document.as_ref() else {
-        unreachable!()
-    };
+pub(super) fn pane(reader: Rc<Reading>, book: Arc<EpubBook>) -> impl IntoElement {
     let publication = book.publication.clone();
     let id = NEXT_PUBLICATION.fetch_add(1, Ordering::Relaxed);
     PUBLICATIONS.lock().unwrap().insert(id, publication);
@@ -51,20 +48,16 @@ pub(super) fn pane(reader: Rc<Reading>, document: Arc<Document>) -> impl IntoEle
     let style = reader.epub_style;
     let settings = reader.app.upgrade().unwrap().settings;
     let dark = computed(move || settings.with(|s| s.appearance == reader_core::Appearance::Dark));
-    let source = document.clone();
     let session = reader.clone();
-    let initial_fraction = reader.epub_fraction.get();
+    let initial_fraction = reader.fraction.get();
     effect(move || {
         style.get();
         dark.get();
         session.translation.invalidate();
         let (page, block) = session.position.get_untracked();
-        let Document::Epub(book) = source.as_ref() else {
-            unreachable!()
-        };
-        session.record_epub(book, page, block);
+        session.record(page, block, session.fraction.get());
     });
-    let source = document.clone();
+    let source = book.clone();
     let previous = signal(ui::ChapterEdge::default());
     let next = signal(ui::ChapterEdge::default());
     effect(move || {
@@ -101,9 +94,7 @@ pub(super) fn pane(reader: Rc<Reading>, document: Arc<Document>) -> impl IntoEle
         })
         .prop("source", move || {
             let (epoch, page, block) = navigation.get();
-            let Document::Epub(book) = source.as_ref() else {
-                unreachable!()
-            };
+            let book = &source;
             let url = format!("{WEB_ORIGIN}{}", book.chapters[page].href);
             let fraction = if epoch == 0 { initial_fraction } else { 0. };
             json!([id, url, {
@@ -112,9 +103,6 @@ pub(super) fn pane(reader: Rc<Reading>, document: Arc<Document>) -> impl IntoEle
             }])
         })
         .on_native_event(move |event: &NativeEvent| {
-            let Document::Epub(book) = document.as_ref() else {
-                unreachable!()
-            };
             let data = &event.data;
             let (epoch, page, _) = navigation.get_untracked();
             if event.name.as_ref() == "escape" {
@@ -171,8 +159,7 @@ pub(super) fn pane(reader: Rc<Reading>, document: Arc<Document>) -> impl IntoEle
                         && block < book.chapters[page].anchors.len()
                         && let Some(fraction) = data["fraction"].as_f64()
                     {
-                        reader.epub_fraction.set(fraction.clamp(0., 1.) as f32);
-                        reader.record_epub(book, page, block);
+                        reader.record(page, block, fraction.clamp(0., 1.) as f32);
                     }
                 }
                 Some("clear") => translation.invalidate(),
@@ -189,10 +176,11 @@ pub(super) fn pane(reader: Rc<Reading>, document: Arc<Document>) -> impl IntoEle
                             word,
                         )
                     });
-                    translation.update(text.to_owned(), context);
-                    if let (Some(x), Some(y)) = (data["x"].as_f64(), data["y"].as_f64()) {
-                        translation.release_local(Point::new(px(x as f32), px(y as f32)));
-                    }
+                    let point = data["x"]
+                        .as_f64()
+                        .zip(data["y"].as_f64())
+                        .map(|(x, y)| Point::new(px(x as f32), px(y as f32)));
+                    translation.select(text.to_owned(), None, context, point);
                 }
                 _ => {}
             }

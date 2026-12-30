@@ -14,35 +14,30 @@ use nsh_core::{
     prelude::*,
 };
 use reader_core::{Appearance, Book, BookId, Format, Location, Settings, Workspace};
-use reader_runtime::{AppPaths, Library, service::Service, translation::TranslationService};
+use reader_runtime::{
+    AppPaths, Library, library::ImportOutcome, service::Service, translation::TranslationService,
+};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
-    path::PathBuf,
     rc::Rc,
-    sync::Arc,
     time::Duration,
 };
 
-struct Boot {
-    books: Vec<Book>,
-    settings: Settings,
-    workspace: Workspace,
-    paths: AppPaths,
-    service: Service,
-    diagnostics: Vec<String>,
+#[derive(PartialEq)]
+pub(crate) struct Catalog {
+    pub ordered: Vec<Book>,
+    index: HashMap<BookId, usize>,
 }
-impl Boot {
-    fn load() -> Result<Self> {
-        let library = Library::open(AppPaths::native()?)?;
-        Ok(Self {
-            books: library.books()?,
-            settings: library.settings()?,
-            workspace: library.workspace()?,
-            diagnostics: library.diagnostics(),
-            paths: library.paths.clone(),
-            service: Service::new(library),
-        })
+
+impl Catalog {
+    fn new(ordered: Vec<Book>) -> Rc<Self> {
+        let index = ordered.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        Rc::new(Self { ordered, index })
+    }
+
+    fn book(&self, id: BookId) -> Option<&Book> {
+        self.index.get(&id).map(|&i| &self.ordered[i])
     }
 }
 
@@ -66,8 +61,8 @@ impl Component for ReaderApp {
             .default_size(Size::new(px(1100.), px(800.)))
             .attributes(attributes)
             .content(move || {
-                when(ready, || match Boot::load() {
-                    Ok(boot) => content(State::new(boot)).into_element(),
+                when(ready, || match State::load() {
+                    Ok(app) => content(app).into_element(),
                     Err(error) => {
                         desktop::current_window().on_close_press(|_| desktop::quit());
                         text(format!("无法打开书库：{error:#}"))
@@ -87,43 +82,47 @@ pub(crate) enum Panel {
     Delete(BookId),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StatusTone {
-    Info,
-    Warning,
+enum BookChange {
+    Opened,
+    Imported(Vec<ImportOutcome>),
+    Renamed,
+    Deleted(BookId),
 }
 
 pub(crate) struct State {
-    pub(crate) books: Signal<Vec<Book>>,
+    pub(crate) books: Signal<Rc<Catalog>>,
     pub(crate) settings: Signal<Settings>,
-    pub(crate) workspace: Signal<Workspace>,
-    pub(crate) active: Memo<Option<BookId>>,
+    workspace: Signal<Workspace>,
+    active: Memo<Option<BookId>>,
     pub(crate) panel: Signal<Option<Panel>>,
-    pub(crate) status: Signal<Option<(StatusTone, String)>>,
+    status: Signal<Option<ui::Notice>>,
     pub(crate) busy: Signal<bool>,
     pub(crate) saving: Signal<bool>,
     pub(crate) paths: AppPaths,
     pub(crate) translations: TranslationService,
     pub(crate) reading: Signal<Option<Rc<Reading>>>,
     pub(crate) widths: [Signal<f32>; 4],
-    documents: RefCell<HashMap<BookId, Arc<Document>>>,
+    documents: RefCell<HashMap<BookId, Document>>,
     locations: RefCell<HashMap<BookId, Location>>,
     service: Service,
     owner: Owner,
     position_writes: RefCell<HashMap<BookId, nsh_core::element::Spawned<()>>>,
-    status_epoch: Cell<u64>,
+    dismiss_notice: Cell<Option<Spawned<()>>>,
     books_requested: Cell<u64>,
     books_applied: Cell<u64>,
 }
 
 impl State {
-    fn new(boot: Boot) -> Rc<Self> {
-        let workspace = signal(boot.workspace);
+    fn load() -> Result<Rc<Self>> {
+        let paths = AppPaths::native()?;
+        let (library, books, settings, workspace) = Library::load(paths.clone())?;
+        let diagnostics = library.diagnostics();
+        let workspace = signal(workspace);
         let app = Rc::new(Self {
-            books: signal(boot.books),
-            settings: signal(boot.settings),
+            books: signal(Catalog::new(books)),
+            settings: signal(settings),
             workspace,
-            active: computed(move || workspace.get().active),
+            active: computed(move || workspace.with(|ws| ws.active)),
             panel: signal(None),
             status: signal(None),
             busy: signal(false),
@@ -132,58 +131,66 @@ impl State {
             widths: [96., 340., 240., 120.].map(signal),
             documents: RefCell::new(HashMap::new()),
             locations: RefCell::new(HashMap::new()),
-            translations: translations(&boot.paths),
-            paths: boot.paths,
-            service: boot.service,
+            translations: translations(&paths),
+            paths,
+            service: Service::new(library),
             owner: Owner::current(),
             position_writes: RefCell::new(HashMap::new()),
-            status_epoch: Cell::new(0),
+            dismiss_notice: Cell::new(None),
             books_requested: Cell::new(0),
             books_applied: Cell::new(0),
         });
         let settings = app.settings;
         effect(move || {
-            set_color_scheme(match settings.get().appearance {
+            set_color_scheme(match settings.with(|s| s.appearance) {
                 Appearance::Light => nsh_core::platform::Appearance::Light,
                 Appearance::Dark => nsh_core::platform::Appearance::Dark,
             });
         });
-        if !boot.diagnostics.is_empty() {
-            app.warn(boot.diagnostics.join("；"));
+        if !diagnostics.is_empty() {
+            app.warn(diagnostics.join("；"));
         }
-        app
+        Ok(app)
     }
 
-    pub(crate) fn message(self: &Rc<Self>, message: impl Into<String>) {
-        self.notify(StatusTone::Info, message);
+    fn warn(&self, message: String) {
+        self.notify(message, true);
     }
 
-    pub(crate) fn warn(self: &Rc<Self>, message: impl Into<String>) {
-        self.notify(StatusTone::Warning, message);
-    }
-
-    fn notify(self: &Rc<Self>, tone: StatusTone, message: impl Into<String>) {
-        self.status.set(Some((tone, message.into())));
-        let epoch = self.status_epoch.get() + 1;
-        self.status_epoch.set(epoch);
-        let app = self.clone();
-        set_timeout(Duration::from_secs(8), move || {
-            if app.status_epoch.get() == epoch {
-                app.status.set(None);
-            }
-        });
+    fn notify(&self, message: String, warning: bool) {
+        self.status.set(Some(ui::Notice {
+            message: message.into(),
+            warning,
+        }));
+        let status = self.status;
+        let timeout = set_timeout(Duration::from_secs(8), move || status.set(None));
+        if let Some(previous) = self.dismiss_notice.replace(Some(timeout)) {
+            previous.cancel();
+        }
     }
 
     pub(crate) fn book(&self, id: BookId) -> Option<Book> {
+        self.books.with_untracked(|books| books.book(id).cloned())
+    }
+
+    fn has_book(&self, id: BookId) -> bool {
         self.books
-            .with_untracked(|books| books.iter().find(|book| book.id == id).cloned())
+            .with_untracked(|books| books.index.contains_key(&id))
+    }
+
+    fn with_reader(&self, f: impl FnOnce(&Reading)) {
+        if self.panel.get_untracked().is_none()
+            && let Some(reader) = self.reading.get_untracked()
+        {
+            f(&reader);
+        }
     }
 
     pub(crate) fn dismiss(&self) {
         if self.panel.get_untracked().is_some() {
             self.panel.set(None);
         } else if let Some(reader) = self.reading.get_untracked() {
-            reader.dismiss_translation();
+            reader.translation.dismiss();
         }
     }
 
@@ -196,7 +203,7 @@ impl State {
     }
 
     pub(crate) fn record(self: &Rc<Self>, id: BookId, location: Location) {
-        if self.saving.get_untracked() || self.book(id).is_none() {
+        if self.saving.get_untracked() || !self.has_book(id) {
             return;
         }
         if self.locations.borrow().get(&id) == Some(&location) {
@@ -224,7 +231,8 @@ impl State {
         }
     }
 
-    fn report(self: &Rc<Self>, job: impl Future<Output = Result<()>> + 'static) {
+    fn save(self: &Rc<Self>, change: impl FnOnce(&mut Library) -> Result<()> + Send + 'static) {
+        let job = self.service.submit(change);
         let app = self.clone();
         spawn(async move {
             if let Err(error) = job.await {
@@ -233,74 +241,74 @@ impl State {
         });
     }
 
-    fn persist_workspace(self: &Rc<Self>) {
+    fn edit_tabs(self: &Rc<Self>, change: impl FnOnce(&mut Workspace)) {
+        self.panel.set(None);
+        self.workspace.update(change);
         let workspace = self.workspace.get_untracked();
-        self.report(
-            self.service
-                .submit(move |lib| lib.save_workspace(&workspace)),
-        );
+        self.save(move |lib| lib.save_workspace(&workspace));
     }
 
-    fn request_books(&self) -> u64 {
+    fn change_books<F>(
+        self: &Rc<Self>,
+        action: &'static str,
+        change: F,
+    ) -> impl Future<Output = ()> + use<F>
+    where
+        F: FnOnce(&mut Library) -> Result<BookChange> + Send + 'static,
+    {
         let revision = self.books_requested.get() + 1;
         self.books_requested.set(revision);
-        revision
-    }
-
-    fn show_books(&self, revision: u64, books: Vec<Book>) {
-        if revision > self.books_applied.get() {
-            self.books_applied.set(revision);
-            self.books.set(books);
+        let job = self
+            .service
+            .submit(move |lib| Ok((change(lib)?, lib.books()?)));
+        let app = self.clone();
+        async move {
+            let (change, books) = match job.await {
+                Ok(value) => value,
+                Err(error) => return app.warn(format!("{action}失败：{error}")),
+            };
+            if let BookChange::Deleted(id) = change {
+                app.locations.borrow_mut().remove(&id);
+                app.close(id);
+            }
+            if revision > app.books_applied.get() {
+                app.books_applied.set(revision);
+                app.books.set(Catalog::new(books));
+            }
+            match change {
+                BookChange::Imported(outcomes) => app.imported(outcomes),
+                BookChange::Renamed => app.panel.set(None),
+                _ => {}
+            }
         }
     }
 
     pub(crate) fn open(self: &Rc<Self>, id: BookId) {
-        if self.saving.get_untracked() || self.book(id).is_none() {
+        if self.saving.get_untracked() || !self.has_book(id) {
             return;
         }
-        self.panel.set(None);
-        self.workspace.update(|ws| ws.open(id));
-        self.persist_workspace();
-        let revision = self.request_books();
-        let job = self.service.submit(move |lib| {
+        self.edit_tabs(|ws| ws.open(id));
+        spawn(self.change_books("更新书架", move |lib| {
             lib.record_open(id)?;
-            lib.books()
-        });
-        let app = self.clone();
-        spawn(async move {
-            match job.await {
-                Ok(books) => app.show_books(revision, books),
-                Err(error) => app.warn(format!("更新书架失败：{error}")),
-            }
-        });
-    }
-
-    pub(crate) fn activate(self: &Rc<Self>, id: Option<BookId>) {
-        self.panel.set(None);
-        self.workspace.update(|ws| ws.active = id);
-        self.persist_workspace();
+            Ok(BookChange::Opened)
+        }));
     }
 
     fn close(self: &Rc<Self>, id: BookId) {
-        self.panel.set(None);
-        self.workspace.update(|ws| ws.close(id));
+        self.edit_tabs(|ws| ws.close(id));
         self.documents.borrow_mut().remove(&id);
         if let Some(task) = self.position_writes.borrow_mut().remove(&id) {
             task.cancel();
         }
-        self.persist_workspace();
         if let Some(location) = self.locations.borrow().get(&id).cloned() {
-            self.report(
-                self.service
-                    .submit(move |lib| lib.save_location(id, &location)),
-            );
+            self.save(move |lib| lib.save_location(id, &location));
         }
     }
 
     pub(crate) fn configure(self: &Rc<Self>, change: impl FnOnce(&mut Settings)) {
         self.settings.update(change);
         let settings = self.settings.get_untracked();
-        self.report(self.service.submit(move |lib| lib.save_settings(&settings)));
+        self.save(move |lib| lib.save_settings(&settings));
     }
 
     pub(crate) fn choose_import(self: &Rc<Self>, folder: bool) {
@@ -322,7 +330,11 @@ impl State {
         spawn(async move {
             match pick_paths(prompt.multiple(true).button_label("导入")).await {
                 Ok(Some(paths)) if !paths.is_empty() && !app.saving.get_untracked() => {
-                    app.import(paths).await
+                    app.notify("正在导入书籍…".into(), false);
+                    app.change_books("导入", move |lib| {
+                        Ok(BookChange::Imported(lib.import(&paths)))
+                    })
+                    .await
                 }
                 Ok(_) => {}
                 Err(error) => app.warn(format!("无法打开文件选择器：{error:?}")),
@@ -331,93 +343,49 @@ impl State {
         });
     }
 
-    async fn import(self: &Rc<Self>, paths: Vec<PathBuf>) {
-        self.message("正在导入书籍…");
-        let revision = self.request_books();
-        match self
-            .service
-            .submit(move |lib| {
-                let outcomes = lib.import(&paths);
-                Ok((outcomes, lib.books()?))
-            })
-            .await
-        {
-            Ok((outcomes, books)) => {
-                self.show_books(revision, books);
-                let count = |status| outcomes.iter().filter(|r| r.status == status).count();
-                let failures = outcomes
-                    .iter()
-                    .filter_map(|r| {
-                        r.error
-                            .as_ref()
-                            .map(|e| format!("{}：{e}", r.path.display()))
-                    })
-                    .collect::<Vec<_>>();
-                for id in outcomes
-                    .iter()
-                    .filter(|r| r.status == "restored")
-                    .filter_map(|r| r.id)
-                {
-                    self.documents.borrow_mut().remove(&id);
-                    if self.active.get_untracked() == Some(id) {
-                        reload(self.clone(), Some(id));
-                    }
-                }
-                let failed = count("failed");
-                let summary = format!(
-                    "已导入 {} 本，已恢复 {} 本，跳过 {} 本重复书籍及 {} 项非书籍或嵌套链接，失败 {} 项。{}",
-                    count("imported"),
-                    count("restored"),
-                    count("duplicate"),
-                    count("skipped"),
-                    failed,
-                    failures.join("；")
-                );
-                if failed > 0 {
-                    self.warn(summary);
-                } else {
-                    self.message(summary);
+    fn imported(self: &Rc<Self>, outcomes: Vec<ImportOutcome>) {
+        let mut counts = HashMap::new();
+        let mut failures = Vec::new();
+        for outcome in &outcomes {
+            *counts.entry(outcome.status.as_str()).or_insert(0usize) += 1;
+            if let Some(error) = &outcome.error {
+                failures.push(format!("{}：{error}", outcome.path.display()));
+            }
+            if outcome.status == "restored"
+                && let Some(id) = outcome.id
+            {
+                self.documents.borrow_mut().remove(&id);
+                if self.active.get_untracked() == Some(id) {
+                    reload(self.clone(), Some(id));
                 }
             }
-            Err(error) => self.warn(format!("导入失败：{error}")),
         }
+        let count = |status: &str| counts.get(status).copied().unwrap_or_default();
+        let failed = count("failed");
+        let summary = format!(
+            "已导入 {} 本，已恢复 {} 本，跳过 {} 本重复书籍及 {} 项非书籍或嵌套链接，失败 {} 项。{}",
+            count("imported"),
+            count("restored"),
+            count("duplicate"),
+            count("skipped"),
+            failed,
+            failures.join("；")
+        );
+        self.notify(summary, failed > 0);
     }
 
     pub(crate) fn rename(self: &Rc<Self>, id: BookId, title: String) {
-        let revision = self.request_books();
-        let job = self.service.submit(move |lib| {
+        spawn(self.change_books("重命名", move |lib| {
             lib.rename(id, &title)?;
-            lib.books()
-        });
-        let app = self.clone();
-        spawn(async move {
-            match job.await {
-                Ok(books) => {
-                    app.show_books(revision, books);
-                    app.panel.set(None);
-                }
-                Err(error) => app.warn(format!("重命名失败：{error}")),
-            }
-        });
+            Ok(BookChange::Renamed)
+        }));
     }
 
     pub(crate) fn delete(self: &Rc<Self>, id: BookId) {
-        let revision = self.request_books();
-        let job = self.service.submit(move |lib| {
+        spawn(self.change_books("删除", move |lib| {
             lib.delete(id)?;
-            lib.books()
-        });
-        let app = self.clone();
-        spawn(async move {
-            match job.await {
-                Ok(books) => {
-                    app.locations.borrow_mut().remove(&id);
-                    app.close(id);
-                    app.show_books(revision, books);
-                }
-                Err(error) => app.warn(format!("删除失败：{error}")),
-            }
-        });
+            Ok(BookChange::Deleted(id))
+        }));
     }
 
     fn quit(self: &Rc<Self>) {
@@ -452,13 +420,8 @@ impl State {
     }
 
     pub(crate) fn toggle_panel(&self, panel: Panel) {
-        self.panel.update(|open| {
-            *open = if open.as_ref() == Some(&panel) {
-                None
-            } else {
-                Some(panel)
-            }
-        });
+        self.panel
+            .update(|open| *open = (open.as_ref() != Some(&panel)).then_some(panel));
     }
 }
 
@@ -481,7 +444,7 @@ fn reload(app: Rc<State>, id: Option<BookId>) {
     }
     let path = app.paths.books().join(&book.filename);
     let format = book.format;
-    let job = blocking(move || Document::open(format, &path).map(Arc::new));
+    let job = blocking(move || Document::open(format, &path));
     spawn(async move {
         let result = job.await.map_err(anyhow::Error::from).and_then(|doc| doc);
         if app.active.get_untracked() != Some(book.id) {
@@ -495,21 +458,15 @@ fn reload(app: Rc<State>, id: Option<BookId>) {
 }
 
 fn content(app: Rc<State>) -> impl IntoElement {
-    let owner = app.clone();
-    effect(move || reload(owner.clone(), owner.active.get()));
+    let handle = stored(app.clone());
+    let active = app.active;
+    effect(move || reload(handle.get(), active.get()));
     desktop::set_quit_mode(nsh_core::desktop::QuitMode::Explicit);
-    desktop::on_quit_request({
-        let app = app.clone();
-        move || app.quit()
-    });
-    desktop::current_window().on_close_press({
-        let app = app.clone();
-        move |_| app.quit()
-    });
+    desktop::on_quit_request(move || handle.get().quit());
+    desktop::current_window().on_close_press(move |_| handle.get().quit());
     shortcuts(app.clone());
 
     let workspace = app.workspace;
-    let active = app.active;
     let books = app.books;
     let tabs = computed(move || {
         let books = books.get();
@@ -517,157 +474,104 @@ fn content(app: Rc<State>) -> impl IntoElement {
             ws.tabs
                 .iter()
                 .filter_map(|id| {
-                    let book = books.iter().find(|book| book.id == *id)?;
+                    let book = books.book(*id)?;
                     Some((*id, book.display_title.clone()))
                 })
                 .collect::<Vec<_>>()
         })
     });
-    let reading = app.reading;
     let panel = app.panel;
+    let reading = app.reading;
     let status = app.status;
     let saving = app.saving;
+    let home = move || active.get().is_none();
+    let tab_strip = nsh_base::tabs()
+        .orientation(Some(nsh_core::geometry::Axis::Horizontal))
+        .flex_row()
+        .items_center()
+        .h_full()
+        .gap(space::S1)
+        .px(space::S2)
+        .test_id("book-tabs")
+        .child(
+            ui::tab_group(home).child(ui::tab_button("shelf-tab", "书架", home, move || {
+                handle.get().edit_tabs(|ws| ws.active = None)
+            })),
+        )
+        .child(dynamic(move || {
+            tabs.get()
+                .into_iter()
+                .map(|(id, title)| {
+                    let selected = move || active.get() == Some(id);
+                    let close = format!("关闭《{title}》");
+                    let tab =
+                        ui::tab_button(&format!("tab-{}", id.0), title, selected, move || {
+                            handle.get().edit_tabs(|ws| ws.active = Some(id))
+                        });
+                    let button = ui::tab_close_button(
+                        &format!("close-{}", id.0),
+                        close,
+                        selected,
+                        move || handle.get().close(id),
+                    );
+                    ui::tab_group(selected)
+                        .child(tab.pr(space::S1))
+                        .child(button)
+                })
+                .collect::<Vec<_>>()
+        }));
+    let header = ui::row()
+        .flex_shrink_0()
+        .h(px(42.))
+        .bg(ui::tab_strip)
+        .child(ui::brand_mark().ml(space::S3).mr(space::S2))
+        .child(ui::toolbar_divider())
+        .child(scroll().horizontal().flex_1().h_full().child(tab_strip));
+    let body = ui::fill()
+        .z_index(-1)
+        .flex_row()
+        .child(dynamic(move || match panel.get() {
+            Some(Panel::Contents) => reading.get().map(|r| r.contents(panel).into_element()),
+            _ => None,
+        }))
+        .child(view().flex_1().min_w(px(0.)).child(dynamic(move || {
+            match active.get() {
+                None => shelf::content(handle.get()).into_element(),
+                Some(_) => match reading.get() {
+                    Some(reader) => reader.view().into_element(),
+                    None => ui::centered()
+                        .gap(space::S3)
+                        .child(spinner("正在打开书籍"))
+                        .child(ui::mono_muted("正在打开书籍…"))
+                        .into_element(),
+                },
+            }
+        })))
+        .child(dynamic(move || match panel.get()? {
+            Panel::Settings => active
+                .get()
+                .map(|_| settings::reading_panel(handle.get()).into_element()),
+            Panel::Rename(id) => {
+                shelf::rename_dialog(handle.get(), id).map(IntoElement::into_element)
+            }
+            Panel::Delete(id) => {
+                shelf::delete_dialog(handle.get(), id).map(IntoElement::into_element)
+            }
+            Panel::Contents => None,
+        }));
     view()
         .flex_1()
         .min_w(px(680.))
         .min_h(px(480.))
         .bg(color::background)
-        .child(
-            view()
-                .flex_row()
-                .flex_shrink_0()
-                .items_center()
-                .h(px(42.))
-                .bg(ui::tab_strip)
-                .child(ui::brand_mark().ml(space::S3).mr(space::S2))
-                .child(ui::toolbar_divider())
-                .child(
-                    scroll().horizontal().flex_1().h_full().child(
-                        nsh_base::tabs()
-                            .orientation(Some(nsh_core::geometry::Axis::Horizontal))
-                            .flex_row()
-                            .items_center()
-                            .h_full()
-                            .gap(space::S1)
-                            .px(space::S2)
-                            .test_id("book-tabs")
-                            .child(ui::tab_group(move || active.get().is_none()).child(
-                                ui::tab_button(
-                                    "shelf-tab",
-                                    "书架",
-                                    move || active.get().is_none(),
-                                    {
-                                        let app = app.clone();
-                                        move || app.activate(None)
-                                    },
-                                ),
-                            ))
-                            .child(dynamic({
-                                let app = app.clone();
-                                move || {
-                                    tabs.get()
-                                        .into_iter()
-                                        .map(|(id, title)| {
-                                            let close_title = format!("关闭《{title}》");
-                                            let app = app.clone();
-                                            let is_active = move || active.get() == Some(id);
-                                            ui::tab_group(is_active)
-                                                .child(
-                                                    ui::tab_button(
-                                                        &format!("tab-{}", id.0),
-                                                        title,
-                                                        is_active,
-                                                        {
-                                                            let app = app.clone();
-                                                            move || app.activate(Some(id))
-                                                        },
-                                                    )
-                                                    .pr(space::S1),
-                                                )
-                                                .child(ui::tab_close_button(
-                                                    &format!("close-{}", id.0),
-                                                    close_title,
-                                                    is_active,
-                                                    move || app.close(id),
-                                                ))
-                                        })
-                                        .collect::<Vec<_>>()
-                                }
-                            })),
-                    ),
-                ),
-        )
+        .child(header)
         .child(toolbar(app.clone()))
-        .child(
-            view()
-                .z_index(-1)
-                .flex_row()
-                .flex_1()
-                .min_h(px(0.))
-                .child(dynamic({
-                    let app = app.clone();
-                    move || match panel.get() {
-                        Some(Panel::Contents) => reading
-                            .get()
-                            .map(|session| session.contents(app.clone()).into_element()),
-                        _ => None,
-                    }
-                }))
-                .child(view().flex_1().min_w(px(0.)).child(dynamic({
-                    let app = app.clone();
-                    move || match active.get() {
-                        None => shelf::view(app.clone()).into_element(),
-                        Some(_) => match reading.get() {
-                            Some(reader) => reader.view().into_element(),
-                            None => view()
-                                .flex_1()
-                                .items_center()
-                                .justify_center()
-                                .gap(space::S3)
-                                .child(
-                                    ely_nsh_base::spinner()
-                                        .label("正在打开书籍")
-                                        .variant(SpinnerVariant::Blocks)
-                                        .size(ElySize::Large),
-                                )
-                                .child(ui::mono_muted("正在打开书籍…"))
-                                .into_element(),
-                        },
-                    }
-                })))
-                .child(dynamic({
-                    let app = app.clone();
-                    move || match panel.get() {
-                        Some(Panel::Settings) => active
-                            .get()
-                            .map(|_| settings::reading_panel(app.clone()).into_element()),
-                        Some(Panel::Rename(id)) => {
-                            shelf::rename_dialog(app.clone(), id).map(|value| value.into_element())
-                        }
-                        Some(Panel::Delete(id)) => {
-                            shelf::delete_dialog(app.clone(), id).map(|value| value.into_element())
-                        }
-                        Some(Panel::Contents) | None => None,
-                    }
-                })),
-        )
+        .child(body)
         .child(when(
-            move || status.get().is_some(),
-            move || {
-                ui::notice(
-                    move || {
-                        status.with(|s| {
-                            s.as_ref()
-                                .map(|(_, msg)| SharedString::from(msg.clone()))
-                                .unwrap_or_default()
-                        })
-                    },
-                    move || status.with(|s| matches!(s, Some((StatusTone::Warning, _)))),
-                    move || status.set(None),
-                )
-            },
+            move || status.with(Option::is_some),
+            move || ui::notice(status),
         ))
-        .child(status_bar(app.clone()))
+        .child(status_bar(app))
         .child(when(saving, || {
             view()
                 .absolute()
@@ -676,79 +580,52 @@ fn content(app: Rc<State>) -> impl IntoElement {
                 .justify_center()
                 .gap(space::S4)
                 .bg(color::background)
-                .child(
-                    ely_nsh_base::spinner()
-                        .label("正在保存")
-                        .variant(SpinnerVariant::Blocks)
-                        .size(ElySize::Large),
-                )
+                .child(spinner("正在保存"))
                 .child(ui::title_text("正在保存阅读位置和设置，请稍候…"))
         }))
 }
 
+fn spinner(label: &'static str) -> impl IntoElement {
+    ely_nsh_base::spinner()
+        .label(label)
+        .variant(SpinnerVariant::Blocks)
+        .size(ElySize::Large)
+}
+
 fn shortcuts(app: Rc<State>) {
-    #[derive(Clone, Copy)]
-    enum Command {
-        ImportFiles,
-        ImportFolder,
-        Settings,
-        CloseTab,
-        Dismiss,
-        Previous,
-        Next,
-        Translate,
-        Copy,
-    }
-    use Command::*;
-    for (key, command) in [
-        ("ctrl+o", ImportFiles),
-        ("ctrl+shift+o", ImportFolder),
-        ("ctrl+,", Settings),
-        ("ctrl+w", CloseTab),
-        ("escape", Dismiss),
-        ("left", Previous),
-        ("pageup", Previous),
-        ("right", Next),
-        ("pagedown", Next),
-        ("ctrl+shift+t", Translate),
-        ("ctrl+c", Copy),
-    ] {
-        let app = app.clone();
-        on_key(key, move |_| {
-            if app.saving.get_untracked() {
-                return;
-            }
-            let reading = app.reading.get_untracked();
-            let has_panel = app.panel.get_untracked().is_some();
-            match command {
-                ImportFiles => app.choose_import(false),
-                ImportFolder => app.choose_import(true),
-                Settings => app.toggle_panel(Panel::Settings),
-                CloseTab if !has_panel => {
-                    if let Some(id) = app.active.get_untracked() {
-                        app.close(id);
-                    }
+    let bind = |keys: &[&str], action: fn(&Rc<State>)| {
+        for &key in keys {
+            let app = app.clone();
+            on_key(key, move |_| {
+                if !app.saving.get_untracked() {
+                    action(&app);
                 }
-                Dismiss => app.dismiss(),
-                Previous | Next if !has_panel => {
-                    if let Some(reader) = reading {
-                        reader.step(matches!(command, Next));
-                    }
-                }
-                Translate if !has_panel => {
-                    if let Some(reader) = reading {
-                        reader.translate();
-                    }
-                }
-                Copy if !has_panel => {
-                    if let Some(reader) = reading {
-                        reader.copy();
-                    }
-                }
-                _ => {}
-            }
-        });
-    }
+            });
+        }
+    };
+    bind(&["ctrl+o"], |app| app.choose_import(false));
+    bind(&["ctrl+shift+o"], |app| app.choose_import(true));
+    bind(&["ctrl+,"], |app| app.toggle_panel(Panel::Settings));
+    bind(&["escape"], |app| app.dismiss());
+    bind(&["ctrl+w"], |app| {
+        if app.panel.get_untracked().is_none()
+            && let Some(id) = app.active.get_untracked()
+        {
+            app.close(id);
+        }
+    });
+    bind(&["left", "pageup"], |app| {
+        app.with_reader(|r| r.step(false))
+    });
+    bind(&["right", "pagedown"], |app| {
+        app.with_reader(|r| r.step(true))
+    });
+    bind(&["ctrl+shift+t"], |app| {
+        app.with_reader(|r| r.translation.translate())
+    });
+    bind(&["ctrl+c"], |app| {
+        app.with_reader(|r| r.translation.copy_source())
+    });
 }
 
 fn toolbar(app: Rc<State>) -> impl IntoElement {
@@ -756,81 +633,49 @@ fn toolbar(app: Rc<State>) -> impl IntoElement {
     let busy = app.busy;
     let panel = app.panel;
     let preferences = app.settings;
-    let theme_target = computed(move || match preferences.with(|s| s.appearance) {
-        Appearance::Light => ("切换到深色模式", Glyph::Moon),
-        Appearance::Dark => ("切换到浅色模式", Glyph::Sun),
-    });
+    let reading = app.reading;
+    let app = stored(app);
+    let imports = [
+        ("import-files", "导入文件…", IconGlyph::File, false),
+        ("import-folder", "导入文件夹…", IconGlyph::Folder, true),
+    ];
+    let theme = ui::toggle_button(
+        "theme",
+        move || match preferences.with(|s| s.appearance) {
+            Appearance::Light => ("切换到深色模式", Glyph::MOON),
+            Appearance::Dark => ("切换到浅色模式", Glyph::SUN),
+        },
+        move || settings::toggle_theme(&app.get()),
+    );
+    let settings = ui::tool_button("settings", "设置…", IconGlyph::Settings, move || {
+        app.get().toggle_panel(Panel::Settings)
+    })
+    .selected(move || panel.get() == Some(Panel::Settings));
     ui::toolbar_strip()
         .child(
-            ui::leading_group()
-                .child(
-                    ui::tool_button(
-                        "import-files",
-                        "导入文件…",
-                        || Glyph::Ely(IconGlyph::File),
-                        {
-                            let app = app.clone();
-                            move || app.choose_import(false)
-                        },
-                    )
-                    .disabled(busy),
-                )
-                .child(
-                    ui::tool_button(
-                        "import-folder",
-                        "导入文件夹…",
-                        || Glyph::Ely(IconGlyph::Folder),
-                        {
-                            let app = app.clone();
-                            move || app.choose_import(true)
-                        },
-                    )
-                    .disabled(busy),
-                ),
+            ui::leading_group().children(imports.map(|(id, label, icon, folder)| {
+                ui::tool_button(id, label, icon, move || app.get().choose_import(folder))
+                    .disabled(busy)
+            })),
         )
         .child(ui::toolbar_divider())
-        .child(dynamic({
-            let app = app.clone();
-            move || match active.get() {
-                None => shelf::layout_button(app.clone()).into_element(),
-                Some(_) => ui::toolbar_group()
-                    .child(
-                        ui::tool_button("toc", "书签", || Glyph::Sidebar, {
-                            let app = app.clone();
-                            move || app.toggle_panel(Panel::Contents)
-                        })
-                        .selected(move || panel.get() == Some(Panel::Contents)),
-                    )
-                    .child(dynamic({
-                        let reading = app.reading;
-                        move || reading.get().map(|reader| reader.toolbar().into_element())
-                    }))
-                    .into_element(),
-            }
+        .child(dynamic(move || match active.get() {
+            None => shelf::layout_button(app.get()).into_element(),
+            Some(_) => ui::toolbar_group()
+                .child(
+                    ui::tool_button("toc", "书签", Glyph::SIDEBAR, move || {
+                        app.get().toggle_panel(Panel::Contents)
+                    })
+                    .selected(move || panel.get() == Some(Panel::Contents)),
+                )
+                .child(dynamic(move || {
+                    reading.get().map(|r| r.toolbar().into_element())
+                }))
+                .into_element(),
         }))
         .child(view().flex_1())
         .child(ui::toolbar_divider())
-        .child(
-            ui::toolbar_group()
-                .child(ui::tool_button(
-                    "theme",
-                    move || theme_target.get().0,
-                    move || theme_target.get().1,
-                    {
-                        let app = app.clone();
-                        move || settings::toggle_theme(&app)
-                    },
-                ))
-                .child(
-                    ui::tool_button(
-                        "settings",
-                        "设置…",
-                        || Glyph::Ely(IconGlyph::Settings),
-                        move || app.toggle_panel(Panel::Settings),
-                    )
-                    .selected(move || panel.get() == Some(Panel::Settings)),
-                ),
-        )
+        .child(ui::toolbar_group().child(theme).child(settings))
 }
 
 fn status_bar(app: Rc<State>) -> impl IntoElement {
@@ -839,6 +684,7 @@ fn status_bar(app: Rc<State>) -> impl IntoElement {
     let settings = app.settings;
     let busy = app.busy;
     let reading = app.reading;
+    let format = move |id| books.with(|list| list.book(id).map(|book| book.format));
     ely_nsh_base::status_bar()
         .label("状态栏")
         .variant(StatusBarVariant::Bar)
@@ -852,8 +698,7 @@ fn status_bar(app: Rc<State>) -> impl IntoElement {
                 None => SharedString::default(),
                 Some(id) => books
                     .with(|list| {
-                        list.iter()
-                            .find(|book| book.id == id)
+                        list.book(id)
                             .map(|book| SharedString::from(book.display_title.clone()))
                     })
                     .unwrap_or_else(|| SharedString::from("阅读中")),
@@ -862,25 +707,17 @@ fn status_bar(app: Rc<State>) -> impl IntoElement {
         .items(move || match active.get() {
             None => vec!["藏书".into(), "视图".into()],
             Some(id) => {
-                let is_pdf = books.with(|list| {
-                    list.iter()
-                        .find(|book| book.id == id)
-                        .is_some_and(|book| book.format == Format::Pdf)
-                });
-                vec![
-                    "格式".into(),
-                    "进度".into(),
-                    if is_pdf {
-                        "缩放".into()
-                    } else {
-                        "字号".into()
-                    },
-                ]
+                let metric = if format(id) == Some(Format::Pdf) {
+                    "缩放"
+                } else {
+                    "字号"
+                };
+                vec!["格式".into(), "进度".into(), metric.into()]
             }
         })
         .values(move || match active.get() {
             None => {
-                let count = books.with(Vec::len);
+                let count = books.with(|books| books.ordered.len());
                 let layout = match settings.with(|s| s.shelf) {
                     reader_core::ShelfLayout::Cards => SharedString::from("卡片"),
                     reader_core::ShelfLayout::List => SharedString::from("列表"),
@@ -888,40 +725,21 @@ fn status_bar(app: Rc<State>) -> impl IntoElement {
                 vec![SharedString::from(format!("{count} 本")), layout]
             }
             Some(id) => {
-                let format = books.with(|list| {
-                    list.iter()
-                        .find(|book| book.id == id)
-                        .map(|book| book.format)
-                });
-                let format_label = match format {
-                    Some(Format::Pdf) => SharedString::from("PDF"),
-                    Some(Format::Epub) => SharedString::from("EPUB"),
-                    None => SharedString::from("--"),
+                let format = format(id);
+                let label = format.map_or_else(|| "--".into(), |f| f.extension().to_uppercase());
+                let Some(reader) = reading.get() else {
+                    return vec![label.into(), "--".into(), "--".into()];
                 };
-                let session = reading.get();
-                let progress = session
-                    .as_ref()
-                    .map(|r| r.progress_text())
-                    .unwrap_or_else(|| SharedString::from("--"));
-                let metric = match (format, session) {
-                    (Some(Format::Pdf), Some(r)) => {
-                        SharedString::from(format!("{}%", ui::zoom_percent(r.zoom.get())))
-                    }
-                    (Some(Format::Epub), Some(r)) => {
-                        SharedString::from(format!("{:.0}pt", r.epub_style.with(|s| s.size)))
-                    }
-                    _ => SharedString::from("--"),
+                let metric = match format {
+                    Some(Format::Pdf) => format!("{}%", ui::zoom_percent(reader.zoom.get())),
+                    Some(Format::Epub) => format!("{:.0}pt", reader.epub_style.with(|s| s.size)),
+                    None => "--".into(),
                 };
-                vec![format_label, progress, metric]
+                vec![label.into(), reader.progress_text(), metric.into()]
             }
         })
         .on_select(move |index: &u32| match (active.get_untracked(), *index) {
-            (None, 1) => app.configure(|s| {
-                s.shelf = match s.shelf {
-                    reader_core::ShelfLayout::Cards => reader_core::ShelfLayout::List,
-                    reader_core::ShelfLayout::List => reader_core::ShelfLayout::Cards,
-                };
-            }),
+            (None, 1) => shelf::toggle_layout(&app),
             (Some(_), 1) => app.toggle_panel(Panel::Contents),
             (Some(_), 2) => app.toggle_panel(Panel::Settings),
             _ => {}
