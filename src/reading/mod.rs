@@ -1,4 +1,4 @@
-mod epub;
+pub(crate) mod epub;
 mod pdf;
 mod scroll;
 mod translation;
@@ -83,6 +83,7 @@ pub struct Reading {
     pub(crate) zoom: Signal<f32>,
     pub(crate) pdf_mode: Signal<PdfSettings>,
     pdf_fraction: Cell<f32>,
+    epub_fraction: Cell<f32>,
     pub(crate) epub_style: Signal<EpubSettings>,
     pub(crate) translation: Translation,
 }
@@ -98,6 +99,7 @@ impl Reading {
         let (mut pdf_mode, mut epub_style) =
             app.settings.with_untracked(|s| (s.pdf, s.epub.clone()));
         let mut pdf_fraction = 0.;
+        let mut epub_fraction = 0.;
         let position = match (app.location(&book), document.as_deref()) {
             (
                 Some(Location::Pdf {
@@ -111,9 +113,19 @@ impl Reading {
                 pdf_fraction = fraction;
                 (page.min(pdf.sizes.len() - 1), 0)
             }
-            (Some(Location::Epub { href, anchor, view }), Ok(Document::Epub(epub))) => {
+            (
+                Some(Location::Epub {
+                    href,
+                    anchor,
+                    view,
+                    fraction,
+                }),
+                Ok(Document::Epub(epub)),
+            ) => {
                 epub_style = view.unwrap_or(epub_style);
+                epub_fraction = fraction.unwrap_or_default();
                 epub.destination(&format!("{href}#{}", encode_component(&anchor)))
+                    .or_else(|| epub.destination(&href))
                     .unwrap_or((0, 0))
             }
             _ => (0, 0),
@@ -127,6 +139,7 @@ impl Reading {
             zoom: signal(1.),
             pdf_mode: signal(pdf_mode),
             pdf_fraction: Cell::new(pdf_fraction),
+            epub_fraction: Cell::new(epub_fraction),
             epub_style: signal(epub_style),
             translation: Translation::new(app.translations.clone()),
         })
@@ -186,7 +199,10 @@ impl Reading {
         if let Ok(doc) = &self.document {
             match doc.as_ref() {
                 Document::Pdf(_) => self.record_pdf(page, 0.),
-                Document::Epub(epub) => self.record_epub(epub, page, block),
+                Document::Epub(epub) => {
+                    self.epub_fraction.set(0.);
+                    self.record_epub(epub, page, block);
+                }
             }
         }
         self.navigation.update(|(epoch, current, offset)| {
@@ -228,10 +244,8 @@ impl Reading {
             block,
             Location::Epub {
                 href: chapter.href.clone(),
-                anchor: chapter
-                    .blocks
-                    .get(block)
-                    .map_or_else(String::new, |b| b.anchor.clone()),
+                anchor: chapter.anchors[block].clone(),
+                fraction: (self.epub_fraction.get() > 0.).then(|| self.epub_fraction.get()),
                 view: Some(self.epub_style.get_untracked()),
             },
         );

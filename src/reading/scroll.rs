@@ -9,7 +9,7 @@ pub(super) fn vertical(target: ElementRef) -> nsh_core::element::Scroll {
     view.wheel_line_height(px(64.))
 }
 
-const TOUCHPAD_GAIN: f32 = 2.;
+pub(super) const TOUCHPAD_GAIN: f32 = 2.;
 const MIN_FLING_PX_PER_SECOND: f32 = 50.;
 
 enum Motion {

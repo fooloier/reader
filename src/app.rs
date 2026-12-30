@@ -179,6 +179,14 @@ impl State {
             .with_untracked(|books| books.iter().find(|book| book.id == id).cloned())
     }
 
+    pub(crate) fn dismiss(&self) {
+        if self.panel.get_untracked().is_some() {
+            self.panel.set(None);
+        } else if let Some(reader) = self.reading.get_untracked() {
+            reader.dismiss_translation();
+        }
+    }
+
     pub(crate) fn location(&self, book: &Book) -> Option<Location> {
         self.locations
             .borrow()
@@ -721,12 +729,7 @@ fn shortcuts(app: Rc<State>) {
                         app.close(id);
                     }
                 }
-                Dismiss if has_panel => app.panel.set(None),
-                Dismiss => {
-                    if let Some(reader) = reading {
-                        reader.dismiss_translation();
-                    }
-                }
+                Dismiss => app.dismiss(),
                 Previous | Next if !has_panel => {
                     if let Some(reader) = reading {
                         reader.step(matches!(command, Next));

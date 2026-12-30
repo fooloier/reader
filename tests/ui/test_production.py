@@ -4,6 +4,7 @@ import queue
 import re
 import threading
 import time
+import zipfile
 
 from support import ROOT, ARTIFACTS, bookmarked_epub, epub, pdf
 from ui.wayland import WaylandDesktop
@@ -333,6 +334,8 @@ class Desktop(WaylandDesktop):
         self.start("deadline")
         self.wait_text("Some bold and italic text.")
         self.click(1035, 64)
+        time.sleep(.25)
+        paper = self.image("100x40+505+280")
         self.drag(215, 126, 447, 178)
         self.click(480, 200)
         source = received.get(timeout=3)
@@ -348,6 +351,12 @@ class Desktop(WaylandDesktop):
         self.capture("retry-dark")
         self.assertEqual(received.get(timeout=1), source)
         self.key("Escape")
+        deadline = time.monotonic() + 1
+        while self.image("100x40+505+280") != paper:
+            if time.monotonic() >= deadline:
+                self.capture("escape-failed")
+                self.fail("按 Escape 后翻译面板未关闭")
+            time.sleep(.04)
         release.set()
         with self.assertRaises(queue.Empty):
             received.get(timeout=.5)
@@ -670,7 +679,7 @@ class Desktop(WaylandDesktop):
         before = self.reading_pixels()
         self.wheel(ctrl=True)
         time.sleep(.4)
-        self.assertTrue(before[64 * 360:] == self.reading_pixels()[:-64 * 360],
+        self.assertTrue(before[96 * 360:] == self.reading_pixels()[:-96 * 360],
                         "EPUB 中 Ctrl + 滚轮应保持普通滚动")
         self.quit()
         books, settings = self.driver({"op": "books"}, {"op": "settings"})
@@ -690,7 +699,8 @@ class Desktop(WaylandDesktop):
         (config / "settings.ini").write_text("[Settings]\ngtk-enable-animations=true\n")
         self.start("wheel")
 
-        for tab, text in ((190, "Reader page 1 selectable text"), (320, "Some bold and italic text.")):
+        for tab, text, step in ((190, "Reader page 1 selectable text", 64),
+                                (320, "Some bold and italic text.", 96)):
             with self.subTest(book=text):
                 self.click(tab, 21)
                 self.wait_text(text)
@@ -706,7 +716,30 @@ class Desktop(WaylandDesktop):
                 end = self.reading_pixels()
                 self.capture(f"wheel-tab-{tab}")
                 self.assertTrue(start != end and middle not in (start, end), "滚动一格时正文未经过中间位置")
-                self.assertTrue(start[64 * 360:] == end[:-64 * 360], "滚轮一格应将正文上移 64 像素")
+                self.assertTrue(start[step * 360:] == end[:-step * 360], f"滚轮一格应将正文上移 {step} 像素")
+        self.quit()
+
+    def test_epub_wheel_accumulates_quick_steps(self):
+        book = self.prepare_books()["epub"]
+        self.driver({"op": "workspace", "value": {"tabs": [book], "active": book}})
+        self.start("wheel")
+        self.wait_text("Some bold and italic text.")
+        self.move(760, 400)
+        time.sleep(.2)
+
+        def pixels(y):
+            return self.run_command("magick", "png:-", "-depth", "8", "gray:-",
+                                    input=self.image(f"350x140+210+{y}")).stdout
+
+        start = pixels(100)
+        target = pixels(100 + 5 * 96)
+        self.assertNotEqual(start, target)
+        for step, expected in ((1, target), (-1, start)):
+            for _ in range(5):
+                self.wheel(step)
+                time.sleep(.03)
+            time.sleep(.35)
+            self.assertTrue(pixels(100) == expected, "连续滚动未到达预期位置")
         self.quit()
 
     def test_scrolled_epub_text_cursor_stays_below_toolbar(self):
@@ -826,6 +859,101 @@ class Desktop(WaylandDesktop):
         self.wait_text("Some bold and italic text.")
         check_size(18)
         self.quit()
+
+    def test_epub_scroll_restores_inside_unmarked_paragraph(self):
+        book = self.root / "unmarked.epub"
+        epub(book)
+        with zipfile.ZipFile(book) as archive:
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        entries["OPS/one.xhtml"] = re.sub(rb' id="p\d+"', b'', entries["OPS/one.xhtml"])
+        with zipfile.ZipFile(book, "w") as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+        _, books = self.driver({"op": "import", "paths": [str(book)]}, {"op": "books"})
+        book_id = books[0]["id"]
+        self.driver({"op": "workspace", "value": {"tabs": [book_id], "active": book_id}})
+        self.start("scroll")
+        self.wait_text("Some bold and italic text.")
+        self.move(560, 420)
+        self.wheel(16)
+        time.sleep(.6)
+        before = self.reading_pixels()
+        self.capture("scrolled")
+        self.quit()
+        books, = self.driver({"op": "books"})
+        location = books[0]["location"]
+        self.assertTrue(location["anchor"].startswith("block-"))
+        self.assertGreater(location["fraction"], 0)
+        self.start("resume")
+        self.wait_text("Paragraph", psm=11)
+        time.sleep(.25)
+        self.capture("resumed")
+        self.assertEqual(self.reading_pixels(), before)
+        self.quit()
+
+    def test_epub_webview_styles_and_chapters(self):
+        requests = []
+
+        class Probe(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                requests.append(self.path)
+                self.send_response(204)
+                self.end_headers()
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Probe)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        book = self.root / "styled.epub"
+        epub(book)
+        with zipfile.ZipFile(book) as archive:
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        entries["OPS/book.opf"] = entries["OPS/book.opf"].decode().replace(
+            "</manifest>", '<item id="css" href="styles/book.css" media-type="text/css"/></manifest>')
+        entries["OPS/styles/book.css"] = '''
+            h1 { font: bold 32px sans-serif; }
+            h1::before { content: "Publisher layout"; }
+            a { position: absolute; top: 120px; left: 50px; font: 22px sans-serif; }
+            html { background: white url(../cover.png) no-repeat right top; }
+            body { background-color: white; color: black; }
+        '''
+        entries["OPS/one.xhtml"] = f'''<html xmlns="http://www.w3.org/1999/xhtml">
+            <head><link rel="stylesheet" href="styles/book.css"/></head>
+            <body><h1 id="p30"></h1><a href="two.xhtml#second">Next chapter</a>
+            <script>document.body.remove()</script>
+            <img src="http://127.0.0.1:{server.server_port}/external.png" alt=""/></body></html>'''
+        with zipfile.ZipFile(book, "w") as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+        _, books = self.driver({"op": "import", "paths": [str(book)]}, {"op": "books"})
+        book_id = books[0]["id"]
+        self.driver({"op": "workspace", "value": {"tabs": [book_id], "active": book_id}})
+        self.start("styled")
+        self.wait_text("Publisher layout", psm=11)
+        self.capture("styled")
+        pixel = self.run_command("magick", "png:-", "-depth", "8", "rgb:-",
+                                 input=self.image("1x1+1040+166")).stdout
+        self.assertEqual(tuple(pixel), (100, 110, 145))
+        for theme, expected in (("light", (247, 246, 242)), ("dark", (25, 28, 33))):
+            if theme == "dark":
+                self.click(1035, 64)
+                time.sleep(.3)
+            self.capture(theme)
+            for x in (40, 540):
+                paper = self.run_command("magick", "png:-", "-depth", "8", "rgb:-",
+                                         input=self.image(f"1x1+{x}+150")).stdout
+                self.assertEqual(tuple(paper), expected)
+        self.click(184, 63)
+        self.wait_text("The end.", psm=11)
+        self.click(149, 63)
+        self.wait_text("Publisher layout", psm=11)
+        self.click(90, 217)
+        self.wait_text("The end.", psm=11)
+        self.quit()
+        books, = self.driver({"op": "books"})
+        self.assertEqual(books[0]["location"]["href"], "/OPS/two.xhtml")
+        self.assertEqual(books[0]["location"]["anchor"], "second")
+        self.assertEqual(requests, [])
 
     def test_epub_anchor_reflow_and_copy(self):
         ids = self.prepare_books()

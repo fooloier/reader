@@ -42,7 +42,6 @@ pub struct Translation {
     context: Part,
     size: Signal<Size<Points>>,
     origin: Rc<Cell<Point<Points>>>,
-    overlay: Rc<Cell<Option<Bounds<Points>>>>,
 }
 
 #[derive(Clone)]
@@ -62,7 +61,6 @@ impl Translation {
             context: Part::new(),
             size: signal(Size::default()),
             origin: Rc::new(Cell::new(Point::default())),
-            overlay: Rc::new(Cell::new(None)),
         }
     }
 
@@ -90,16 +88,6 @@ impl Translation {
         self.selection.set((text, context));
     }
 
-    pub fn release(&self, point: Point<Points>) {
-        let (text, context) = self.selection.get_untracked();
-        self.release_selection(point, text, None, context);
-    }
-
-    pub(super) fn relative(&self, point: Point<Points>) -> Point<Points> {
-        let origin = self.origin.get();
-        Point::new(point.x - origin.x, point.y - origin.y)
-    }
-
     pub fn release_selection(
         &self,
         point: Point<Points>,
@@ -107,25 +95,35 @@ impl Translation {
         body: Option<String>,
         context: Option<String>,
     ) {
+        let origin = self.origin.get();
+        self.snapshot_at(
+            Point::new(point.x - origin.x, point.y - origin.y),
+            text,
+            body,
+            context,
+        );
+    }
+
+    fn snapshot_at(
+        &self,
+        point: Point<Points>,
+        text: String,
+        body: Option<String>,
+        context: Option<String>,
+    ) {
         if !text.trim().is_empty() {
-            let release = Some(self.relative(point));
             self.snapshot.set(Some(Snapshot {
                 text,
                 body,
                 context,
-                release,
+                release: Some(point),
             }));
         }
     }
 
-    pub fn covers(&self, point: Point<Points>) -> bool {
-        let point = self.relative(point);
-        self.overlay.get().is_some_and(|bounds| {
-            let x = point.x - bounds.origin.x;
-            let y = point.y - bounds.origin.y;
-            (0. ..=bounds.size.width.0).contains(&x.0)
-                && (0. ..=bounds.size.height.0).contains(&y.0)
-        })
+    pub fn release_local(&self, point: Point<Points>) {
+        let (text, context) = self.selection.get_untracked();
+        self.snapshot_at(point, text, None, context);
     }
 
     pub fn copy_source(&self) {
@@ -190,7 +188,6 @@ impl Translation {
         let result = self.main.state;
         let translator = self.clone();
         dynamic(move || {
-            translator.overlay.set(None);
             let snapshot = snapshot.get()?;
             let area_size = size_sig.get();
             let point = snapshot.release;
@@ -207,10 +204,6 @@ impl Translation {
                 let width = 64.;
                 let height = 32.;
                 let (x, y) = position(width, height);
-                translator.overlay.set(Some(Bounds::new(
-                    Point::new(px(x), px(y)),
-                    Size::new(px(width), px(height)),
-                )));
                 let translator = translator.clone();
                 return Some(
                     view()
@@ -226,10 +219,6 @@ impl Translation {
             let width = 396_f32.min(area_size.width.0);
             let height = 248_f32.min(area_size.height.0);
             let (x, y) = position(width, height);
-            translator.overlay.set(Some(Bounds::new(
-                Point::new(px(x), px(y)),
-                Size::new(px(width), px(height)),
-            )));
             let close = translator.clone();
             let word = selected_word(&snapshot.text);
             let (status, body) = if word.is_some() {

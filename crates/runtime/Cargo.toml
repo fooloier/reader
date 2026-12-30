@@ -20,8 +20,5 @@ percent-encoding = "2"
 ureq = { version = "3", features = ["json"] }
 crossbeam-channel = "0.5"
 
-[dev-dependencies]
-markdown = "1.0.0"
-
 [features]
 test-support = []

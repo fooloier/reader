@@ -175,17 +175,17 @@ class LibraryTests(RuntimeCase):
         self.command(op="books")
         self.assertTrue((self.library / "data/books/orphan.epub").exists())
 
-    def test_epub_blocks_toc_resources_and_fixed_layout_rejection(self):
+    def test_epub_xhtml_toc_resources_and_fixed_layout_rejection(self):
         _, book_id = self.import_epub()
         doc = self.command(op="epub", id=book_id)
         self.assertEqual(len(doc["chapters"]), 2)
         self.assertTrue(any("#p30" in item["href"] for item in doc["toc"]))
-        blocks = doc["chapters"][0]["blocks"]
-        self.assertTrue(any(b["anchor"] == "p30" for b in blocks))
-        text = "\n".join(b["markdown"] for b in blocks)
-        self.assertIn("**bold**", text)
-        self.assertIn("| --- | --- |", text)
-        self.assertIn("/OPS/cover.png", text)
+        chapter = doc["chapters"][0]
+        self.assertIn("p30", chapter["anchors"])
+        self.assertIn("<strong>bold</strong>", chapter["xhtml"])
+        self.assertIn("<tr><th>名称</th><th>值</th></tr>", chapter["xhtml"])
+        self.assertIn('src="cover.png"', chapter["xhtml"])
+        self.assertIn("/OPS/cover.png", doc["image_hrefs"])
         epub(self.sources / "fixed.epub", fixed=True)
         result = self.command(op="import", paths=[str(self.sources / "fixed.epub")])
         self.assertEqual(result[0]["status"], "failed")
@@ -261,12 +261,12 @@ class LibraryTests(RuntimeCase):
         book_id = result[0]["id"]
         doc = self.command(op="epub", id=book_id)
         self.assertEqual(len(doc["chapters"]), 4)
-        self.assertEqual(doc["chapters"][1]["blocks"], [])
-        self.assertIn("%25", doc["chapters"][0]["blocks"][0]["markdown"])
-        self.assertTrue(any("Hello **bold** world" in b["markdown"] for b in doc["chapters"][2]["blocks"]))
+        self.assertIn("<body/>", doc["chapters"][1]["xhtml"])
+        self.assertIn("%25", doc["chapters"][0]["xhtml"])
+        self.assertIn("Hello <b>bold</b> world", doc["chapters"][2]["xhtml"])
         self.assertGreater(doc["toc"][1]["depth"], doc["toc"][0]["depth"])
         href = doc["toc"][1]["href"]
-        self.assertEqual(self.command(op="destination", id=book_id, href=href), [3, 1])
+        self.assertEqual(self.command(op="destination", id=book_id, href=href), [3, 2])
         self.assertIsNone(self.command(op="destination", id=book_id, href=doc["toc"][2]["href"]))
         self.assertIn("/OPS/%E5%B0%81%E9%9D%A2%20%2520%23%29.png", doc["image_hrefs"])
         location = {"format": "epub", "href": doc["chapters"][3]["href"], "anchor": "节 %20#"}
@@ -279,7 +279,7 @@ class LibraryTests(RuntimeCase):
         book2 = result[0]["id"]
         doc2 = self.command(op="epub", id=book2)
         self.assertEqual(len(doc2["chapters"]), 4)
-        self.assertEqual(self.command(op="destination", id=book2, href=doc2["toc"][1]["href"]), [3, 1])
+        self.assertEqual(self.command(op="destination", id=book2, href=doc2["toc"][1]["href"]), [3, 2])
 
     def test_real_import_process_interruption_cleans_partial_staging(self):
         source = self.sources / "large.pdf"

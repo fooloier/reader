@@ -39,6 +39,8 @@ pub enum Location {
         href: String,
         anchor: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        fraction: Option<f32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         view: Option<EpubSettings>,
     },
 }
@@ -49,8 +51,9 @@ impl Location {
             (Self::Pdf { fraction, view, .. }, Format::Pdf) => {
                 (0.0..=1.0).contains(fraction) && view.is_none_or(PdfSettings::is_valid)
             }
-            (Self::Epub { view, .. }, Format::Epub) => {
-                view.as_ref().is_none_or(EpubSettings::is_valid)
+            (Self::Epub { view, fraction, .. }, Format::Epub) => {
+                fraction.is_none_or(|v| (0.0..=1.0).contains(&v))
+                    && view.as_ref().is_none_or(EpubSettings::is_valid)
             }
             _ => false,
         }
@@ -217,6 +220,7 @@ mod tests {
             !Location::Epub {
                 href: "a".into(),
                 anchor: "b".into(),
+                fraction: None,
                 view: None,
             }
             .matches(Format::Pdf)
@@ -225,6 +229,7 @@ mod tests {
             !Location::Epub {
                 href: "a".into(),
                 anchor: "b".into(),
+                fraction: None,
                 view: Some(EpubSettings {
                     size: 0.,
                     ..Default::default()

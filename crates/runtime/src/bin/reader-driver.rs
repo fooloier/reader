@@ -70,7 +70,14 @@ fn execute(library: &mut Library, c: Value) -> Result<Value> {
             if c["op"] == "destination" {
                 serde_json::to_value(doc.destination(c["href"].as_str().context("缺少 href")?))?
             } else {
-                json!({"chapters":doc.chapters,"toc":doc.toc,"images":doc.images.len(), "image_hrefs":doc.images.keys().collect::<Vec<_>>()})
+                let images: Vec<_> = doc.publication.image_hrefs().collect();
+                let mut chapters = Vec::new();
+                for chapter in &doc.chapters {
+                    let url = format!("{}{}", reader_runtime::epub::WEB_ORIGIN, chapter.href);
+                    let (_, bytes) = doc.publication.resource(&url).context("缺少章节")?;
+                    chapters.push(json!({"href": chapter.href, "anchors": chapter.anchors, "xhtml": std::str::from_utf8(&bytes)?}));
+                }
+                json!({"chapters":chapters,"toc":doc.toc,"images":images.len(), "image_hrefs":images})
             }
         }
         _ => bail!("未知操作"),

@@ -25,9 +25,10 @@ pub fn configure_wayland() {
 }
 
 #[nsh_core::element::native_components(linux)]
-pub fn configure_text_rendering(_: &nsh_platform_linux::Components) {
+pub fn configure_text_rendering(components: &nsh_platform_linux::Components) {
     use nsh_platform_linux::gtk4::{Settings, glib, prelude::*};
 
+    reading::epub::register(components);
     let Some(settings) = Settings::default() else {
         return;
     };
